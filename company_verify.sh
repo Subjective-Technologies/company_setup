@@ -345,7 +345,12 @@ check_api_certificate_names() {
     warn "API certificate names not checked; company file is empty"
     return
   fi
-  label="$(printf '%s' "$company" | tr '[:upper:]' '[:lower:]')"
+  label="$(python3 - "$company" <<'PY'
+import re, sys
+label = re.sub(r"[^a-z0-9]+", "-", sys.argv[1].strip().lower()).strip("-")[:63].strip("-")
+print(label)
+PY
+)"
   for zone in $API_TLS_ZONES; do
     expected+="${expected:+,}${label}-devagents.${zone}"
   done
@@ -447,7 +452,7 @@ check_company_clone() {
   name="$(head -n 1 "$COMPANY_FILE" 2>/dev/null)"
   slug="$(python3 - "$name" <<'PY'
 import re, sys
-slug = re.sub(r"[^a-z0-9-]+", "-", sys.argv[1].strip().lower()).strip("-")
+slug = re.sub(r"[^a-z0-9_]+", "_", sys.argv[1].strip().lower()).strip("_")
 print("" if not slug or ".." in slug else slug[:80])
 PY
 )"

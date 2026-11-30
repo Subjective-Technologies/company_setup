@@ -129,8 +129,8 @@ fi
 COMPANY_NAME="$1"
 
 case "$COMPANY_NAME" in
-  ""|[-.]*|*/*|*$'\n'*|*' ' )
-    echo "refuse: company name must be a single token without slashes" >&2
+  ""|[-.]*|*/*|*$'\n'* )
+    echo "refuse: company name must not be empty, start with '-' or '.', or contain a slash or newline" >&2
     exit 2
     ;;
 esac
@@ -702,9 +702,19 @@ enforce_firebase_project() {
   log "fix  $ENV_FILE FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID"
 }
 
+# Hostnames stay hyphenated. The company folder uses underscores; a space in
+# "Company Name" must not land in a certificate name.
+dns_label() {
+  python3 - "$1" <<'PY'
+import re, sys
+label = re.sub(r"[^a-z0-9]+", "-", sys.argv[1].strip().lower()).strip("-")[:63].strip("-")
+print(label)
+PY
+}
+
 api_tls_domains() {
   local label domains="" zone
-  label="$(printf '%s' "$COMPANY_NAME" | tr '[:upper:]' '[:lower:]')"
+  label="$(dns_label "$COMPANY_NAME")"
   for zone in $API_TLS_ZONES; do
     domains+="${domains:+,}${label}-devagents.${zone}"
   done
@@ -813,7 +823,7 @@ EOF
 company_slug() {
   python3 - "$1" <<'PY'
 import re, sys
-slug = re.sub(r"[^a-z0-9-]+", "-", sys.argv[1].strip().lower()).strip("-")
+slug = re.sub(r"[^a-z0-9_]+", "_", sys.argv[1].strip().lower()).strip("_")
 print("" if not slug or ".." in slug else slug[:80])
 PY
 }

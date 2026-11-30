@@ -49,7 +49,7 @@ The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 
 
 ## Company repository folder
 
-The script also creates `/<company>/<company>`, for example `/cardnexia/cardnexia`. The folder name is the company name in lowercase, with anything other than letters, digits and `-` turned into `-`. The company's own repository is cloned there, and the agents write the company's model and code there, for example `/cardnexia/cardnexia/architecture/cardnexia.xmi`. The UML editor opens that file.
+The script also creates `/<company>/<company>`, for example `/cardnexia/cardnexia`. The folder name is the company name in lowercase, with anything other than letters, digits and `_` turned into `_`. A space becomes `_`, so `Company Name` is `/company_name/company_name`. A hyphen in the name becomes `_` too. Certificate hostnames stay hyphenated (`company-name-devagents.<zone>`), because a DNS label cannot contain `_` or a space. The company's own repository is cloned there, and the agents write the company's model and code there, for example `/cardnexia/cardnexia/architecture/cardnexia.xmi`. The UML editor opens that file.
 
 The dashboard clones the repository over SSH as root, but the agents run as `subjective`. So the script gives `subjective` read and write access through ACLs, default ACLs included. That covers files created later by root as well. It also adds the folder to the system git `safe.directory`, so root and `subjective` can both run git in it whoever owns the files. Running the script again fixes the permissions on a repository cloned before this step existed. `company_verify.sh` fails if `subjective` cannot write a file there. It warns if the repository or its `.xmi` model is still missing or empty.
 

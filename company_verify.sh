@@ -190,6 +190,16 @@ check_proxy_binary() {
     return
   fi
   ok "CLIProxy binary $PROXY_BIN"
+  if LC_ALL=C grep -a -F -q "user id, firebase token, and company name are required" "$PROXY_BIN"; then
+    ok "CLIProxy binary is our Firebase build"
+  else
+    fail "CLIProxy binary is not our fork; management would ask for a key (re-run company_setup.sh)"
+  fi
+  if [[ -f "$PROXY_DIR/internal/api/handlers/management/firebase_identity.go" ]]; then
+    ok "CLIProxy source has Firebase sign-in"
+  else
+    fail "CLIProxy checkout has no Firebase sign-in (re-run company_setup.sh after updating $PROXY_DIR)"
+  fi
 }
 
 check_secret_file() {
@@ -571,20 +581,40 @@ check_http() {
   fi
 }
 
+check_cliproxy_signin() {
+  local unit="/etc/systemd/system/cli-proxy-api.service"
+  if [[ -f "$unit" ]] && grep -q '^Environment=FIREBASE_PROJECT_ID=.' "$unit"; then
+    ok "CLIProxy unit has FIREBASE_PROJECT_ID"
+  else
+    fail "CLIProxy unit has no FIREBASE_PROJECT_ID; management sign-in is refused"
+  fi
+  local body code
+  body="$(mktemp)"
+  code="$(curl -s -o "$body" -w '%{http_code}' --max-time 5 http://127.0.0.1:8317/v8/management/config || true)"
+  if [[ "$code" == "401" ]] && grep -F -q "user id, firebase token, and company name are required" "$body"; then
+    ok "CLIProxy management asks for Firebase sign-in"
+  else
+    fail "CLIProxy management is not our Firebase build (HTTP ${code})"
+  fi
+  rm -f "$body"
+}
+
 check_proxy_remote() {
   [[ "$CLIPROXY_PUBLIC" == "1" && -f "$PROXY_CONFIG" ]] || return 0
-  if grep -Eq '^  allow-remote:[[:space:]]*true' "$PROXY_CONFIG"; then
+  if grep -Eq '^[[:space:]]*allow-remote:[[:space:]]*true[[:space:]]*$' "$PROXY_CONFIG"; then
     ok "CLIProxy management allow-remote true"
   else
     fail "CLIProxy management allow-remote is not true; the dashboard cannot manage it"
   fi
-  local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8317/management.html || true)"
-  if [[ "$code" == "200" ]]; then
-    ok "CLIProxy control panel /management.html 200"
+  local body code
+  body="$(mktemp)"
+  code="$(curl -s -o "$body" -w '%{http_code}' --max-time 5 http://127.0.0.1:8317/management.html || true)"
+  if [[ "$code" == "200" ]] && grep -F -q "Sign in to CLIProxy" "$body" && ! grep -F -q "Management Key" "$body"; then
+    ok "CLIProxy control panel signs in with Firebase"
   else
-    fail "CLIProxy /management.html returned $code, expected 200"
+    fail "CLIProxy /management.html is not the Firebase sign-in page (HTTP ${code})"
   fi
+  rm -f "$body"
 }
 
 # /<slug>/<slug>: the company's own repository, written by the agents. The slug
@@ -699,6 +729,7 @@ check_unit "subjective-devagents-fastapi.service" "$RUNNER"
 check_listeners
 check_public_dns
 check_http
+check_cliproxy_signin
 check_proxy_remote
 check_company_clone
 check_update_timer

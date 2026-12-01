@@ -10,7 +10,7 @@
 # Creates /subjective and clones only what those two services execute:
 #
 #   services/subjective_devagents_fastapi   API, plus its plugin and lib submodules
-#   services/CLIProxyAPI                    source of the proxy; the binary is downloaded
+#   services/CLIProxyAPI                    our fork; setup builds this binary
 #   clients/desktop/subjective_chat         browser UI the API serves
 #
 # Then, as root, it installs and starts two systemd units:
@@ -28,9 +28,12 @@
 # units listen on all interfaces, and a closed provider firewall was not
 # what left the names unreachable.
 # CLIProxy listens on all interfaces with management.allow-remote: true and
-# the control panel on. Every request still needs the client key (/v1) or
-# the management key (/v0/management). CLIPROXY_PUBLIC=0 keeps the old
-# localhost-only mode and skips the proxied CLIProxy name.
+# the control panel on. Model calls need the client key (/v1). The management
+# panel signs in with the Firebase user id, the Firebase token, and the
+# company name. Setup builds that binary from this fork. The upstream
+# release, which asks for a management key, is not installed.
+# CLIPROXY_PUBLIC=0 keeps the old localhost-only mode and skips the proxied
+# CLIProxy name.
 # The client key is generated once and stored in
 # /etc/subjective-devagents-fastapi.env (mode 600). It is not printed.
 #
@@ -51,9 +54,11 @@
 # code: default ACLs let the service user write there even though the dashboard
 # clones it as root, and a system safe.directory lets either user run git there.
 #
-# Re-running keeps existing checkouts, keys, env, and unit files. In config.yaml
-# only server.host, management.allow-remote and disable-control-panel are
-# re-enforced (and the proxy restarted if one of them changed).
+# Re-running keeps existing checkouts, keys, env, and unit files. A CLIProxy
+# binary that is not this fork, or that does not match the checkout, is rebuilt
+# and the proxy is restarted. In config.yaml only server.host,
+# management.allow-remote and disable-control-panel are re-enforced (and the
+# proxy restarted if one of them changed).
 # If /subjective is already the full monorepo, the script stops and changes nothing.
 
 set -euo pipefail
@@ -64,7 +69,6 @@ COMPANY_FILE="${COMPANY_FILE:-/company_name}"
 SETUP_USER="${SETUP_USER:-subjective}"
 ENV_FILE="${ENV_FILE:-/etc/subjective-devagents-fastapi.env}"
 MGMT_KEY_FILE="${MGMT_KEY_FILE:-/etc/cli-proxy-api.management-key}"
-CLIPROXY_VERSION="${CLIPROXY_VERSION:-}"
 FIREBASE_PROJECT_ID="${FIREBASE_PROJECT_ID:-subjectivetechnologies-login}"
 CLIPROXY_PUBLIC="${CLIPROXY_PUBLIC:-1}"
 if [[ "$CLIPROXY_PUBLIC" == "1" ]]; then
@@ -77,6 +81,7 @@ else
   PROXY_DISABLE_PANEL="true"
 fi
 PROXY_CONFIG_CHANGED=0
+PROXY_BINARY_CHANGED=0
 # HTTPS for the DevAgents API on :8080. One certificate covers
 # <company>-devagents.<zone> for every zone. The public URL is
 # https://<company>-devagents.<zone>:8080. DNS is published above, before
@@ -109,8 +114,8 @@ Usage: company_setup.sh [--dry-run] <company_name>
 
 Write <company_name> to /company_name, clone the DevAgents API and CLIProxy
 into /subjective, and install both as systemd services. A real run needs root.
-Existing checkouts, config, and unit files are kept. The full Subjective
-monorepo at /subjective is never modified.
+Existing checkouts, config, and unit files are kept. CLIProxy is built from
+our fork. The full Subjective monorepo at /subjective is never modified.
 
 Public names are published when CLOUDFLARE_API_TOKEN is set, or both
 CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY. The token is not printed. Without
@@ -296,65 +301,182 @@ install_venv() {
   log "venv $py"
 }
 
-cliproxy_asset() {
-  local arch asset
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64) asset="linux_amd64" ;;
-    aarch64|arm64) asset="linux_aarch64" ;;
+# The string our management middleware returns when the Firebase fields are
+# missing. The upstream release does not contain it; it asks for a management key.
+CLIPROXY_FIREBASE_MARK="user id, firebase token, and company name are required"
+CLIPROXY_FORK_MARK="internal/api/handlers/management/firebase_identity.go"
+
+go_arch() {
+  case "$(uname -m)" in
+    x86_64) printf '%s\n' amd64 ;;
+    aarch64|arm64) printf '%s\n' arm64 ;;
     *)
-      echo "refuse: no CLIProxy release asset for $arch" >&2
+      echo "refuse: no Go toolchain for $(uname -m)" >&2
       exit 1
       ;;
   esac
-  printf '%s\n' "$asset"
+}
+
+go_at_least() {
+  local bin="$1"
+  "$bin" version 2>/dev/null | python3 -c '
+import re, sys
+major, minor = (int(x) for x in sys.argv[1:3])
+match = re.search(r"go(\d+)\.(\d+)", sys.stdin.read())
+raise SystemExit(0 if match and (int(match.group(1)), int(match.group(2))) >= (major, minor) else 1)
+' "$2" "$3"
+}
+
+# CLIProxy's go.mod needs Go 1.26. Use one that is already installed, or fetch
+# the current stable release for this machine.
+ensure_go() {
+  local gobin=""
+  if command -v go >/dev/null 2>&1; then
+    gobin="$(command -v go)"
+  elif [[ -x /usr/local/go/bin/go ]]; then
+    gobin="/usr/local/go/bin/go"
+  fi
+  if [[ -n "$gobin" ]] && go_at_least "$gobin" 1 26; then
+    export PATH="$(dirname "$gobin"):${PATH}"
+    log "go $("$gobin" version | awk '{print $3}')"
+    return 0
+  fi
+  local arch json picked version filename sha url tmp
+  arch="$(go_arch)"
+  log "install Go 1.26+ for linux/${arch}"
+  json="$(curl -fsSL -H "User-Agent: company-setup" "https://go.dev/dl/?mode=json")"
+  if ! picked="$(printf '%s' "$json" | python3 -c '
+import json, sys
+arch = sys.argv[1]
+releases = json.load(sys.stdin)
+
+def parse(version):
+    numbers = version.removeprefix("go").split(".")
+    return tuple(int(part) for part in numbers[:2])
+
+for release in releases:
+    if not release.get("stable", True):
+        continue
+    if parse(release["version"]) < (1, 26):
+        continue
+    for item in release.get("files", []):
+        if item.get("os") == "linux" and item.get("arch") == arch and item.get("kind") == "archive":
+            print(release["version"])
+            print(item["filename"])
+            print(item["sha256"])
+            raise SystemExit(0)
+raise SystemExit("refuse: no Go release for linux/%s" % arch)
+' "$arch")"; then
+    exit 1
+  fi
+  version="$(sed -n '1p' <<<"$picked")"
+  filename="$(sed -n '2p' <<<"$picked")"
+  sha="$(sed -n '3p' <<<"$picked")"
+  url="https://go.dev/dl/${filename}"
+  tmp="$(mktemp -d)"
+  log "download $url"
+  curl -fL --retry 3 -o "$tmp/$filename" "$url"
+  echo "${sha}  ${tmp}/${filename}" | sha256sum -c -
+  rm -rf /usr/local/go
+  tar -C /usr/local -xzf "$tmp/$filename"
+  rm -rf "$tmp"
+  export PATH="/usr/local/go/bin:${PATH}"
+  if ! go_at_least /usr/local/go/bin/go 1 26; then
+    echo "refuse: installed Go is older than 1.26" >&2
+    exit 1
+  fi
+  log "go ${version}"
+}
+
+ensure_build_tools() {
+  if command -v gcc >/dev/null 2>&1; then
+    log "gcc $(gcc -dumpversion)"
+    return 0
+  fi
+  log "install build-essential (CLIProxy uses CGO)"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "refuse: gcc is required to build CLIProxy" >&2
+    exit 1
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y build-essential
+}
+
+cliproxy_head() {
+  local full
+  full="$(git -C "$PROXY_DIR" -c 'safe.directory=*' rev-parse HEAD)"
+  printf '%s\n' "${full:0:7}"
+}
+
+# Our build embeds the Firebase error and the short commit. An upstream binary
+# has neither, so a re-run replaces it instead of keeping it.
+cliproxy_binary_matches() {
+  local file="$1"
+  local commit="$2"
+  [[ -f "$file" ]] || return 1
+  LC_ALL=C grep -a -F -q "$CLIPROXY_FIREBASE_MARK" "$file" || return 1
+  LC_ALL=C grep -a -F -q "$commit" "$file"
+}
+
+refuse_foreign_cliproxy() {
+  echo "refuse: ${PROXY_DIR} is not our CLIProxy (missing ${CLIPROXY_FORK_MARK}). Setup builds Subjective-Technologies/CLIProxyAPI and does not install the upstream release." >&2
+  exit 1
 }
 
 install_cliproxy_binary() {
-  if [[ -x "$PROXY_BIN" ]]; then
-    log "keep $PROXY_BIN"
-    return 0
-  fi
-  local asset tag version archive url tmp binary group
-  asset="$(cliproxy_asset)"
+  local commit=""
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "dry-run: download CLIProxyAPI ${CLIPROXY_VERSION:-latest} ${asset} -> $PROXY_BIN"
+    if [[ -d "$PROXY_DIR/.git" || -f "$PROXY_DIR/.git" ]]; then
+      [[ -f "$PROXY_DIR/$CLIPROXY_FORK_MARK" ]] || refuse_foreign_cliproxy
+      commit="$(cliproxy_head)"
+      if cliproxy_binary_matches "$PROXY_BIN" "$commit"; then
+        log "dry-run: keep $PROXY_BIN ($commit)"
+        return 0
+      fi
+    fi
+    log "dry-run: build $PROXY_DIR (our Firebase CLIProxy) -> $PROXY_BIN"
     return 0
   fi
-  if [[ -n "$CLIPROXY_VERSION" ]]; then
-    tag="$CLIPROXY_VERSION"
-    [[ "$tag" == v* ]] || tag="v$tag"
-  else
-    tag="$(curl -fsSL -H "User-Agent: company-setup" \
-      https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+  [[ -f "$PROXY_DIR/$CLIPROXY_FORK_MARK" ]] || refuse_foreign_cliproxy
+  commit="$(cliproxy_head)"
+  if cliproxy_binary_matches "$PROXY_BIN" "$commit"; then
+    log "keep $PROXY_BIN ($commit)"
+    return 0
   fi
-  version="${tag#v}"
-  archive="CLIProxyAPI_${version}_${asset}.tar.gz"
-  url="https://github.com/router-for-me/CLIProxyAPI/releases/download/${tag}/${archive}"
-  tmp="$(mktemp -d)"
-  log "download $url"
-  # The checksum file names the archive. Saving under that name is what sha256sum -c checks.
-  curl -fL --retry 3 -o "$tmp/$archive" "$url"
-  curl -fsSL -o "$tmp/checksums.txt" \
-    "https://github.com/router-for-me/CLIProxyAPI/releases/download/${tag}/checksums.txt"
-  (
-    cd "$tmp"
-    grep "$archive" checksums.txt | sha256sum -c -
-  )
-  mkdir -p "$tmp/extract"
-  tar -xzf "$tmp/$archive" -C "$tmp/extract"
-  binary="$(find "$tmp/extract" -type f \( -name cli-proxy-api -o -name CLIProxyAPI \) -print -quit)"
-  if [[ -z "$binary" ]]; then
-    echo "refuse: release archive has no cli-proxy-api binary" >&2
-    find "$tmp/extract" -type f >&2
-    rm -rf "$tmp"
+  ensure_go
+  ensure_build_tools
+  local built out group
+  built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  out="$(mktemp /tmp/cli-proxy-api.build.XXXXXX)"
+  log "build CLIProxy ${commit} (our Firebase sign-in)"
+  mkdir -p /var/cache/company-setup/go /var/cache/company-setup/gomod
+  if ! (
+    cd "$PROXY_DIR"
+    export GOCACHE=/var/cache/company-setup/go
+    export GOMODCACHE=/var/cache/company-setup/gomod
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0=safe.directory
+    export GIT_CONFIG_VALUE_0='*'
+    CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
+      -ldflags="-s -w -X 'main.Version=${commit}' -X 'main.Commit=${commit}' -X 'main.BuildDate=${built}'" \
+      -o "$out" ./cmd/server/
+  ); then
+    rm -f "$out"
+    echo "refuse: CLIProxy build failed" >&2
     exit 1
   fi
-  install -d -o "$SETUP_USER" -g "$(id -gn "$SETUP_USER")" -m 755 "$PROXY_DIR/bin"
-  install -o "$SETUP_USER" -g "$(id -gn "$SETUP_USER")" -m 755 "$binary" "$PROXY_BIN"
-  rm -rf "$tmp"
-  log "installed $PROXY_BIN ($tag)"
+  if ! cliproxy_binary_matches "$out" "$commit"; then
+    rm -f "$out"
+    echo "refuse: built CLIProxy has no Firebase sign-in" >&2
+    exit 1
+  fi
+  group="$(id -gn "$SETUP_USER")"
+  install -d -o "$SETUP_USER" -g "$group" -m 755 "$PROXY_DIR/bin"
+  install -o "$SETUP_USER" -g "$group" -m 755 "$out" "$PROXY_BIN"
+  rm -f "$out"
+  PROXY_BINARY_CHANGED=1
+  log "installed $PROXY_BIN ($commit)"
 }
 
 write_env_file() {
@@ -627,8 +749,20 @@ start_unit() {
   fi
   systemctl daemon-reload
   if systemctl is-active --quiet "$unit"; then
-    if [[ "$unit" == "cli-proxy-api.service" && "$PROXY_CONFIG_CHANGED" -eq 1 ]]; then
-      log "restart $unit (config changed)"
+    local why=""
+    if [[ "$unit" == "cli-proxy-api.service" ]]; then
+      if [[ "$PROXY_CONFIG_CHANGED" -eq 1 ]]; then
+        why="config"
+      fi
+      if [[ "$PROXY_BINARY_CHANGED" -eq 1 ]]; then
+        why="${why:+$why, }binary"
+      fi
+      if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 ]]; then
+        why="${why:+$why, }firebase project"
+      fi
+    fi
+    if [[ -n "$why" ]]; then
+      log "restart $unit ($why)"
       systemctl restart "$unit"
       return 0
     fi
@@ -1286,14 +1420,7 @@ write_proxy_config
 write_runner
 install_units
 enforce_cliproxy_firebase
-if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
-  systemctl daemon-reload
-fi
 start_unit "cli-proxy-api.service" 8317
-if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
-  log "restart cli-proxy-api.service (firebase project)"
-  systemctl restart cli-proxy-api.service
-fi
 start_unit "subjective-devagents-fastapi.service" 8080
 if [[ "$API_ENV_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
   log "restart subjective-devagents-fastapi.service (env changed)"
@@ -1307,7 +1434,7 @@ install_update_timer
 log "done"
 log "services: cli-proxy-api.service on ${PROXY_HOST:-0.0.0.0}:8317, subjective-devagents-fastapi.service on :8080"
 log "client key: $ENV_FILE (not printed)"
-log "management key: $MGMT_KEY_FILE (not printed)"
+log "management sign-in: Firebase user id, token, and the company name"
 log "not installed: nginx :8788, port-80 socket, legacy Node :8787, logs service, vendor CLIs"
 log "company repo: clone it into ${COMPANY_CLONE:-/<company>/<company>} (dashboard: Companies -> computer -> repositories); agents write there"
 log "updates: subjective-devagents-update.timer follows the tested 'stable' tag (journalctl -t devagents-update)"

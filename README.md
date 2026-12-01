@@ -26,7 +26,7 @@ Preview the plan without changing the machine:
 sudo ./company_setup.sh --dry-run "Company Name"
 ```
 
-Running it again keeps existing checkouts, the generated key, and unit files that already belong to this tree.
+Running it again keeps existing checkouts, the generated key, and unit files that already belong to this tree. CLIProxy is compiled from `services/CLIProxyAPI`. A binary that is not that Firebase build is replaced. The upstream CLIProxy release is not downloaded.
 
 Check the install after it finishes. This is read-only and exits 0 only when the files, git checkouts, and both services are healthy:
 
@@ -47,7 +47,7 @@ DevAgents is served at `https://<company>-devagents.<zone>:8080` for each zone (
 
 Publish the records by exporting `CLOUDFLARE_API_TOKEN`, or both `CLOUDFLARE_EMAIL` and `CLOUDFLARE_API_KEY`, before the run. The credential is not printed. DevAgents and the older `<company>-api` name are DNS-only, because the browser connects to port 8080 on the machine. CLIProxy is `<company>-cliproxy.<zone>`, proxied, with an origin rule that forwards it to port 8317. A name that already points somewhere else is left untouched and the run stops. With no credential, the run also stops if those names do not already point at this machine. The host firewall is not changed.
 
-The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 600) and is not printed. The web dashboard reaches CLIProxy through Cloudflare at `https://<company>-cliproxy.<zone>`. CLIProxy listens on all interfaces with `management.allow-remote: true` and the control panel on. `/v1` still needs the client key and `/v0/management` the management key. Re-running `company_setup.sh` puts those three settings back if they drifted, and restarts the proxy only when something changed. `CLIPROXY_PUBLIC=0` keeps the old localhost-only mode and does not publish the proxied CLIProxy name.
+The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 600) and is not printed. The web dashboard reaches CLIProxy through Cloudflare at `https://<company>-cliproxy.<zone>`. CLIProxy listens on all interfaces with `management.allow-remote: true` and the control panel on. `/v1` still needs the client key. The management panel is built from `services/CLIProxyAPI` during setup. It signs in with the Firebase user id, the Firebase token, and the company name. Setup does not download the upstream release, which asks for a management key. Re-running `company_setup.sh` rebuilds that binary when the checkout changed or the installed binary is not our build, puts the network settings back if they drifted, and restarts the proxy only when something changed. The unit gets `FIREBASE_PROJECT_ID` so token checks use the same project as DevAgents. `CLIPROXY_PUBLIC=0` keeps the old localhost-only mode and does not publish the proxied CLIProxy name.
 
 ## Company repository folder
 

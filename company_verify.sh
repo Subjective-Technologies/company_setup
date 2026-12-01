@@ -249,6 +249,13 @@ check_env_contract() {
       ok "env $key is set"
     fi
   done
+  for key in COORDINATION_COMPANY_ID COORDINATION_CALLBACK_URL SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN; do
+    if [[ -z "$(env_value "$key")" ]]; then
+      warn "env $key is unset; channel runs that outlive the member's sign-in fail with invalid_token"
+    else
+      ok "env $key is set"
+    fi
+  done
   value="$(env_value SUBJECTIVE_DEVAGENTS_LLM_PROXY_URL)"
   if [[ "$value" != "http://127.0.0.1:8317/v1" ]]; then
     fail "proxy URL is '$value', expected http://127.0.0.1:8317/v1"
@@ -651,6 +658,12 @@ PY
     ok "git safe.directory $clone"
   else
     fail "git safe.directory missing for $clone"
+  fi
+  if sudo -u "$SETUP_USER" HOME="$(getent passwd "$SETUP_USER" | cut -d: -f6)" \
+      git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*'; then
+    ok "git safe.directory * for $SETUP_USER"
+  else
+    fail "$SETUP_USER does not trust root-owned repositories; agent git calls fail with dubious ownership (worktree_observation_failed). Re-run company_setup.sh"
   fi
   if [[ ! -d "$clone/.git" && ! -f "$clone/.git" ]]; then
     warn "company repository not cloned into $clone yet"

@@ -53,7 +53,7 @@ The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 
 
 The script also creates `/<company>/<company>`, for example `/cardnexia/cardnexia`. The folder name is the company name in lowercase, with anything other than letters, digits and `_` turned into `_`. A space becomes `_`, so `Company Name` is `/company_name/company_name`. A hyphen in the name becomes `_` too. Certificate hostnames stay hyphenated (`company-name-devagents.<zone>`), because a DNS label cannot contain `_` or a space. The company's own repository is cloned there, and the agents write the company's model and code there, for example `/cardnexia/cardnexia/architecture/cardnexia.xmi`. The UML editor opens that file.
 
-The dashboard clones the repository over SSH as root, but the agents run as `subjective`. So the script gives `subjective` read and write access through ACLs, default ACLs included. That covers files created later by root as well. It also adds the folder to the system git `safe.directory`, so root and `subjective` can both run git in it whoever owns the files. Running the script again fixes the permissions on a repository cloned before this step existed. `company_verify.sh` fails if `subjective` cannot write a file there. It warns if the repository or its `.xmi` model is still missing or empty.
+The dashboard clones the repository over SSH as root, but the agents run as `subjective`. So the script gives `subjective` read and write access through ACLs, default ACLs included. That covers files created later by root as well. It also adds the folder to the system git `safe.directory` and sets `safe.directory = *` in the git config of `subjective`. The repository itself sits one folder down and every submodule is its own work tree, and before git 2.46 `safe.directory` matches only exact paths, so without the second setting every agent git call fails with "dubious ownership" (DevAgents shows `worktree_observation_failed`). Running the script again fixes the permissions on a repository cloned before this step existed. `company_verify.sh` fails if `subjective` cannot write a file there. It warns if the repository or its `.xmi` model is still missing or empty.
 
 ## After the services are up
 
@@ -69,3 +69,7 @@ sudo -u subjective /subjective/services/CLIProxyAPI/bin/cli-proxy-api \
 The same binary accepts `--codex-login`, `--xai-login`, and `--kimi-login`.
 
 For HTTPS, put the certificate at `/etc/subjective-devagents-fastapi/tls/fullchain.pem` and the key at `privkey.pem`, then restart `subjective-devagents-fastapi`. The service listens with TLS when both files are present.
+
+## Chat API callbacks
+
+A channel run reports its progress to the Chat API. `company_setup.sh` writes `COORDINATION_COMPANY_ID`, `COORDINATION_CALLBACK_URL` and `SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN` into `/etc/subjective-devagents-fastapi.env`. It takes the company id and service token from `SUBJECTIVE_WORKFLOW_COMPANY` and `SUBJECTIVE_WORKFLOW_SERVICE_TOKEN`, either in its own environment or in the `.env` of the company repository cloned into `/<company>/<company>`. Without them DevAgents reports with the member's Firebase sign-in, and a run that outlives it fails with `invalid_token`. If the repository is cloned after setup, run the script again. `company_verify.sh` warns while any of the three is missing.

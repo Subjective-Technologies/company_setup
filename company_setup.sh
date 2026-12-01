@@ -852,6 +852,56 @@ enforce_firebase_project() {
 # before that check existed has no FIREBASE_PROJECT_ID, and then every
 # management sign-in is refused.
 PROXY_FIREBASE_CHANGED=0
+# A channel run reports to the Chat API. Without these three values DevAgents keeps
+# using the member's Firebase sign-in for every callback, and a run that outlives it
+# (ID tokens last an hour) fails with invalid_token. With them the run switches to
+# the company's workflow service identity when it is admitted.
+# The company id and service token come from SUBJECTIVE_WORKFLOW_COMPANY and
+# SUBJECTIVE_WORKFLOW_SERVICE_TOKEN in the environment of this run, or from the
+# .env of the company repository the dashboard cloned into $COMPANY_CLONE.
+COORDINATION_CALLBACK_URL="${COORDINATION_CALLBACK_URL:-https://subjective-api-chat.subjectivetechnologies.workers.dev}"
+
+company_setting() {
+  local key="$1" file value="${!1:-}"
+  if [[ -z "$value" && -n "$COMPANY_CLONE" ]]; then
+    for file in "$COMPANY_CLONE"/*/.env; do
+      [[ -f "$file" ]] || continue
+      value="$(grep -m1 "^${key}=" "$file" | cut -d= -f2-)"
+      [[ -n "$value" ]] && break
+    done
+  fi
+  printf '%s' "$value"
+}
+
+enforce_coordination_callbacks() {
+  [[ "$DRY_RUN" -eq 1 || ! -f "$ENV_FILE" ]] && return 0
+  local company token
+  company="$(company_setting SUBJECTIVE_WORKFLOW_COMPANY)"
+  token="$(company_setting SUBJECTIVE_WORKFLOW_SERVICE_TOKEN)"
+  if [[ -z "$company" || -z "$token" ]]; then
+    if [[ -z "$(env_value COORDINATION_COMPANY_ID)" ]]; then
+      log "warn no company id or workflow service token yet; channel runs longer than the member's sign-in fail with invalid_token. Re-run after cloning the company repository."
+    fi
+    return 0
+  fi
+  if [[ -z "$(env_value COORDINATION_COMPANY_ID)" ]]; then
+    printf 'COORDINATION_COMPANY_ID=%s\n' "$company" >>"$ENV_FILE"
+    API_ENV_CHANGED=1
+    log "fix  $ENV_FILE COORDINATION_COMPANY_ID=$company"
+  fi
+  if [[ -z "$(env_value COORDINATION_CALLBACK_URL)" ]]; then
+    printf 'COORDINATION_CALLBACK_URL=%s\n' "$COORDINATION_CALLBACK_URL" >>"$ENV_FILE"
+    API_ENV_CHANGED=1
+    log "fix  $ENV_FILE COORDINATION_CALLBACK_URL=$COORDINATION_CALLBACK_URL"
+  fi
+  if [[ -z "$(env_value SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN)" ]]; then
+    printf 'SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN=%s\n' "$token" >>"$ENV_FILE"
+    API_ENV_CHANGED=1
+    log "fix  $ENV_FILE SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN (not printed)"
+  fi
+  chmod 600 "$ENV_FILE"
+}
+
 enforce_cliproxy_firebase() {
   [[ "$DRY_RUN" -eq 1 ]] && return 0
   local unit="/etc/systemd/system/cli-proxy-api.service"
@@ -1309,6 +1359,19 @@ prepare_company_clone() {
     git config --system --add safe.directory "$COMPANY_CLONE"
     log "git safe.directory $COMPANY_CLONE"
   fi
+  # The dashboard clones the repository into a folder below $COMPANY_CLONE (for
+  # example $COMPANY_CLONE/subjective) and each submodule is its own root-owned
+  # work tree. safe.directory only matches exact paths before git 2.46, so the entry
+  # above never covers them and every agent git call failed with "dubious
+  # ownership" (DevAgents reported it as worktree_observation_failed). The service
+  # user trusts every repository instead; it is the only account the agents run as
+  # on this single-company machine.
+  if ! sudo -u "$SETUP_USER" HOME="$(getent passwd "$SETUP_USER" | cut -d: -f6)" \
+      git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*'; then
+    sudo -u "$SETUP_USER" HOME="$(getent passwd "$SETUP_USER" | cut -d: -f6)" \
+      git config --global --add safe.directory '*'
+    log "git safe.directory * for $SETUP_USER"
+  fi
   if sudo -u "$SETUP_USER" test -w "$COMPANY_CLONE"; then
     log "ok   $SETUP_USER can write $COMPANY_CLONE"
   else
@@ -1416,6 +1479,7 @@ install_cliproxy_binary
 write_env_file
 enforce_public_api
 enforce_firebase_project
+enforce_coordination_callbacks
 write_proxy_config
 write_runner
 install_units

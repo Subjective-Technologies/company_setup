@@ -570,6 +570,7 @@ User=${SETUP_USER}
 Group=$(id -gn "$SETUP_USER" 2>/dev/null || echo "$SETUP_USER")
 WorkingDirectory=${PROXY_DIR}
 Environment=HOME=/home/${SETUP_USER}
+Environment=FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}
 ExecStart=${PROXY_BIN} --config ${PROXY_CONFIG}
 Restart=on-failure
 RestartSec=5
@@ -711,6 +712,22 @@ enforce_firebase_project() {
   printf 'FIREBASE_PROJECT_ID=%s\n' "$FIREBASE_PROJECT_ID" >>"$ENV_FILE"
   API_ENV_CHANGED=1
   log "fix  $ENV_FILE FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID"
+}
+
+# CLIProxy verifies the same Firebase project as DevAgents. A unit installed
+# before that check existed has no FIREBASE_PROJECT_ID, and then every
+# management sign-in is refused.
+PROXY_FIREBASE_CHANGED=0
+enforce_cliproxy_firebase() {
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+  local unit="/etc/systemd/system/cli-proxy-api.service"
+  [[ -f "$unit" ]] || return 0
+  if grep -q '^Environment=FIREBASE_PROJECT_ID=.' "$unit"; then
+    return 0
+  fi
+  sed -i "/^Environment=HOME=/a Environment=FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}" "$unit"
+  PROXY_FIREBASE_CHANGED=1
+  log "fix  $unit FIREBASE_PROJECT_ID"
 }
 
 # Hostnames stay hyphenated. The company folder uses underscores; a space in
@@ -1268,7 +1285,15 @@ enforce_firebase_project
 write_proxy_config
 write_runner
 install_units
+enforce_cliproxy_firebase
+if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+  systemctl daemon-reload
+fi
 start_unit "cli-proxy-api.service" 8317
+if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+  log "restart cli-proxy-api.service (firebase project)"
+  systemctl restart cli-proxy-api.service
+fi
 start_unit "subjective-devagents-fastapi.service" 8080
 if [[ "$API_ENV_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
   log "restart subjective-devagents-fastapi.service (env changed)"

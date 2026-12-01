@@ -43,9 +43,11 @@ Omit the name to accept whatever `/company_name` already contains. A service tha
 | `cli-proxy-api.service` | `0.0.0.0:8317` |
 | `subjective-devagents-fastapi.service` | `0.0.0.0:8080` |
 
-DevAgents is served at `https://<company>-devagents.<zone>:8080` for each zone (`subjectivetechnologies.com` and `worktwins.com`). `company_setup.sh` requests one Let's Encrypt certificate covering those names. The DNS records are created when the VM is provisioned. Until they resolve, `subjective-api-tls.timer` retries the certificate every 15 minutes.
+DevAgents is served at `https://<company>-devagents.<zone>:8080` for each zone (`subjectivetechnologies.com` and `worktwins.com`). `company_setup.sh` publishes those DNS records, then requests one Let's Encrypt certificate covering those names. Until they resolve, `subjective-api-tls.timer` retries the certificate every 15 minutes.
 
-The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 600) and is not printed. The web dashboard reaches CLIProxy through Cloudflare at `https://<company>-cliproxy.<zone>`. `provision_server.py` creates that DNS record and the Cloudflare rule that forwards it to port 8317. So CLIProxy listens on all interfaces with `management.allow-remote: true` and the control panel on. `/v1` still needs the client key and `/v0/management` the management key. Re-running `company_setup.sh` puts those three settings back if they drifted, and restarts the proxy only when something changed. `CLIPROXY_PUBLIC=0` keeps the old localhost-only mode.
+Publish the records by exporting `CLOUDFLARE_API_TOKEN`, or both `CLOUDFLARE_EMAIL` and `CLOUDFLARE_API_KEY`, before the run. The credential is not printed. DevAgents and the older `<company>-api` name are DNS-only, because the browser connects to port 8080 on the machine. CLIProxy is `<company>-cliproxy.<zone>`, proxied, with an origin rule that forwards it to port 8317. A name that already points somewhere else is left untouched and the run stops. With no credential, the run also stops if those names do not already point at this machine. The host firewall is not changed.
+
+The proxy client key is stored in `/etc/subjective-devagents-fastapi.env` (mode 600) and is not printed. The web dashboard reaches CLIProxy through Cloudflare at `https://<company>-cliproxy.<zone>`. CLIProxy listens on all interfaces with `management.allow-remote: true` and the control panel on. `/v1` still needs the client key and `/v0/management` the management key. Re-running `company_setup.sh` puts those three settings back if they drifted, and restarts the proxy only when something changed. `CLIPROXY_PUBLIC=0` keeps the old localhost-only mode and does not publish the proxied CLIProxy name.
 
 ## Company repository folder
 

@@ -311,6 +311,148 @@ check_unit() {
   fi
 }
 
+check_public_dns() {
+  local company label ip zone name got
+  company="$(head -n 1 "$COMPANY_FILE" 2>/dev/null || true)"
+  if [[ -z "$company" ]]; then
+    fail "public DNS not checked; company file is empty"
+    return
+  fi
+  label="$(python3 - "$company" <<'PY'
+import re, sys
+label = re.sub(r"[^a-z0-9]+", "-", sys.argv[1].strip().lower()).strip("-")[:63].strip("-")
+print(label)
+PY
+)"
+  if [[ -z "$label" ]]; then
+    fail "public DNS not checked; company name does not make a DNS label"
+    return
+  fi
+  ip="$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+  for zone in $API_TLS_ZONES; do
+    name="${label}-devagents.${zone}"
+    got="$(python3 - "$name" "$zone" <<'PY'
+import random, socket, struct, sys
+name, zone = sys.argv[1], sys.argv[2]
+
+def read_name(data, offset):
+    labels, jumped, end, hops = [], False, offset, 0
+    while True:
+        length = data[offset]
+        if length == 0:
+            return ".".join(labels), (end if jumped else offset + 1)
+        if length & 0xC0 == 0xC0:
+            if not jumped:
+                end = offset + 2
+            offset = ((length & 0x3F) << 8) | data[offset + 1]
+            jumped, hops = True, hops + 1
+            if hops > 20:
+                raise ValueError("dns pointer loop")
+            continue
+        offset += 1
+        labels.append(data[offset:offset + length].decode())
+        offset += length
+
+def query(qname, server, qtype):
+    header = struct.pack(">HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 0)
+    question = b"".join(bytes([len(p)]) + p.encode() for p in qname.rstrip(".").split("."))
+    question += b"\x00" + struct.pack(">HH", qtype, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(5)
+    sock.sendto(header + question, (server, 53))
+    data, _ = sock.recvfrom(2048)
+    _rid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if flags & 0xF:
+        return []
+    _n, i = read_name(data, 12)
+    i += 4
+    answers = []
+    for _ in range(an):
+        _n, i = read_name(data, i)
+        typ, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[i:i + 10])
+        start = i + 10
+        i = start + rdlen
+        if typ == qtype == 1 and rdlen == 4:
+            answers.append(".".join(str(b) for b in data[start:start + 4]))
+        elif typ == qtype == 2:
+            host, _ = read_name(data, start)
+            answers.append(host)
+    return answers
+
+ns = query(zone, "1.1.1.1", 2)
+ns_ip = query(ns[0].rstrip("."), "1.1.1.1", 1)[0] if ns else ""
+print(" ".join(query(name, ns_ip, 1) if ns_ip else []))
+PY
+)"
+    if [[ " $got " == *" $ip "* ]]; then
+      ok "DevAgents DNS $name -> $ip"
+    else
+      fail "DevAgents DNS $name does not point at this machine (${got:-no A record})"
+    fi
+    name="${label}-cliproxy.${zone}"
+    got="$(python3 - "$name" "$zone" <<'PY'
+import random, socket, struct, sys
+name, zone = sys.argv[1], sys.argv[2]
+
+def read_name(data, offset):
+    labels, jumped, end, hops = [], False, offset, 0
+    while True:
+        length = data[offset]
+        if length == 0:
+            return ".".join(labels), (end if jumped else offset + 1)
+        if length & 0xC0 == 0xC0:
+            if not jumped:
+                end = offset + 2
+            offset = ((length & 0x3F) << 8) | data[offset + 1]
+            jumped, hops = True, hops + 1
+            if hops > 20:
+                raise ValueError("dns pointer loop")
+            continue
+        offset += 1
+        labels.append(data[offset:offset + length].decode())
+        offset += length
+
+def query(qname, server, qtype):
+    header = struct.pack(">HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 0)
+    question = b"".join(bytes([len(p)]) + p.encode() for p in qname.rstrip(".").split("."))
+    question += b"\x00" + struct.pack(">HH", qtype, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(5)
+    sock.sendto(header + question, (server, 53))
+    data, _ = sock.recvfrom(2048)
+    _rid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if flags & 0xF:
+        return []
+    _n, i = read_name(data, 12)
+    i += 4
+    answers = []
+    for _ in range(an):
+        _n, i = read_name(data, i)
+        typ, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[i:i + 10])
+        start = i + 10
+        i = start + rdlen
+        if typ == qtype == 1 and rdlen == 4:
+            answers.append(".".join(str(b) for b in data[start:start + 4]))
+        elif typ == qtype == 2:
+            host, _ = read_name(data, start)
+            answers.append(host)
+    return answers
+
+ns = query(zone, "1.1.1.1", 2)
+ns_ip = query(ns[0].rstrip("."), "1.1.1.1", 1)[0] if ns else ""
+print(" ".join(query(name, ns_ip, 1) if ns_ip else []))
+PY
+)"
+    if [[ "$CLIPROXY_PUBLIC" == "1" ]]; then
+      if [[ -n "$got" ]]; then
+        ok "CLIProxy DNS $name resolves"
+      else
+        fail "CLIProxy DNS $name has no A record"
+      fi
+    fi
+  done
+}
+
 check_listeners() {
   local rows
   rows="$(ss -ltn 'sport = :8317' | awk 'NR > 1 { print $4 }')"
@@ -555,6 +697,7 @@ fi
 check_unit "cli-proxy-api.service" "$PROXY_BIN"
 check_unit "subjective-devagents-fastapi.service" "$RUNNER"
 check_listeners
+check_public_dns
 check_http
 check_proxy_remote
 check_company_clone

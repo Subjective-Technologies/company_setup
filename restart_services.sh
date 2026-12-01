@@ -13,8 +13,14 @@
 #
 # A unit that has hit its start limit is reset first so this run can bring
 # it back. The script then waits until CLIProxy answers on :8317 and the
-# API answers /healthz, and prints systemctl status for both. Secrets are
-# not printed.
+# API answers /healthz, and prints the public links and systemctl status
+# for both. Secrets are not printed.
+#
+# Public links follow company_setup.sh: the company name in /company_name
+# becomes a hyphenated DNS label, then
+#   https://<label>-devagents.<zone>:8080
+#   https://<label>-cliproxy.<zone>
+# for each zone in API_TLS_ZONES.
 #
 # This is a hard restart. To let running agent turns finish first, use
 # services/subjective_devagents_fastapi/scripts/drain_restart.sh instead.
@@ -26,6 +32,8 @@ PROXY_UNIT="${PROXY_UNIT:-cli-proxy-api.service}"
 API_UNIT="${API_UNIT:-subjective-devagents-fastapi.service}"
 TLS_CERT="${TLS_CERT:-/etc/subjective-devagents-fastapi/tls/fullchain.pem}"
 TLS_KEY="${TLS_KEY:-/etc/subjective-devagents-fastapi/tls/privkey.pem}"
+COMPANY_FILE="${COMPANY_FILE:-/company_name}"
+API_TLS_ZONES="${API_TLS_ZONES:-subjectivetechnologies.com worktwins.com}"
 
 usage() {
   cat <<'EOF'
@@ -33,7 +41,7 @@ Usage: restart_services.sh
 
 Restart cli-proxy-api.service and subjective-devagents-fastapi.service.
 Run as root. A stopped unit is started. Exits 0 when both are active and
-answering, then prints systemctl status for both units.
+answering, then prints their public links and systemctl status.
 EOF
 }
 
@@ -127,6 +135,43 @@ print_status() {
   systemctl --no-pager --full status "$PROXY_UNIT" "$API_UNIT"
 }
 
+# Hostnames stay hyphenated, matching company_setup.sh. A space in
+# "Company Name" must not land in a DNS label.
+dns_label() {
+  python3 - "$1" <<'PY'
+import re, sys
+label = re.sub(r"[^a-z0-9]+", "-", sys.argv[1].strip().lower()).strip("-")[:63].strip("-")
+print(label)
+PY
+}
+
+print_links() {
+  local scheme="http" name="" label="" zone
+  if [[ -f "$TLS_CERT" && -f "$TLS_KEY" ]]; then
+    scheme="https"
+  fi
+  log ""
+  log "links:"
+  log "DevAgents API  ${scheme}://127.0.0.1:8080"
+  log "CLIProxy       http://127.0.0.1:8317"
+  log "CLIProxy panel http://127.0.0.1:8317/management.html"
+  if [[ -f "$COMPANY_FILE" ]]; then
+    name="$(head -n 1 "$COMPANY_FILE")"
+  fi
+  if [[ -n "$name" ]]; then
+    label="$(dns_label "$name")"
+  fi
+  if [[ -z "$label" ]]; then
+    log "public links skipped: company name missing in $COMPANY_FILE"
+    return 0
+  fi
+  for zone in $API_TLS_ZONES; do
+    log "DevAgents API  https://${label}-devagents.${zone}:8080"
+    log "CLIProxy       https://${label}-cliproxy.${zone}"
+    log "CLIProxy panel https://${label}-cliproxy.${zone}/management.html"
+  done
+}
+
 require_unit "$PROXY_UNIT"
 require_unit "$API_UNIT"
 
@@ -137,3 +182,6 @@ wait_api
 
 log "services: $PROXY_UNIT and $API_UNIT restarted"
 print_status
+status_rc=$?
+print_links
+exit "$status_rc"

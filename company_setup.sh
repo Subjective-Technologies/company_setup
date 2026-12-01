@@ -19,11 +19,18 @@
 #   subjective-devagents-fastapi.service    0.0.0.0:8080
 #
 # The web dashboard reaches CLIProxy through Cloudflare at
-# https://<company>-cliproxy.<zone> (DNS + Origin Rule :8317 are created by
-# provision_server.py). So CLIProxy listens on all interfaces with
-# management.allow-remote: true and the control panel on. Every request still
-# needs the client key (/v1) or the management key (/v0/management).
-# CLIPROXY_PUBLIC=0 keeps the old localhost-only mode.
+# https://<company>-cliproxy.<zone>. This script publishes that name, the
+# DevAgents names, and the origin rule that forwards CLIProxy to port 8317.
+# Set CLOUDFLARE_API_TOKEN, or CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY.
+# Names that already point here are left alone. A name that points somewhere
+# else is refused. With no credentials, setup stops if the names do not
+# already resolve to this machine. The host firewall is not changed: these
+# units listen on all interfaces, and a closed provider firewall was not
+# what left the names unreachable.
+# CLIProxy listens on all interfaces with management.allow-remote: true and
+# the control panel on. Every request still needs the client key (/v1) or
+# the management key (/v0/management). CLIPROXY_PUBLIC=0 keeps the old
+# localhost-only mode and skips the proxied CLIProxy name.
 # The client key is generated once and stored in
 # /etc/subjective-devagents-fastapi.env (mode 600). It is not printed.
 #
@@ -72,9 +79,9 @@ fi
 PROXY_CONFIG_CHANGED=0
 # HTTPS for the DevAgents API on :8080. One certificate covers
 # <company>-devagents.<zone> for every zone. The public URL is
-# https://<company>-devagents.<zone>:8080. DNS for that name is created when
-# the VM is provisioned; until it resolves, a timer retries every 15 minutes.
-# API_TLS=0 disables.
+# https://<company>-devagents.<zone>:8080. DNS is published above, before
+# the certificate request. Until the names resolve, a timer retries every
+# 15 minutes. API_TLS=0 disables the certificate.
 API_TLS="${API_TLS:-1}"
 API_TLS_ZONES="${API_TLS_ZONES:-subjectivetechnologies.com worktwins.com}"
 API_TLS_DIR="/etc/subjective-devagents-fastapi/tls"
@@ -104,6 +111,10 @@ Write <company_name> to /company_name, clone the DevAgents API and CLIProxy
 into /subjective, and install both as systemd services. A real run needs root.
 Existing checkouts, config, and unit files are kept. The full Subjective
 monorepo at /subjective is never modified.
+
+Public names are published when CLOUDFLARE_API_TOKEN is set, or both
+CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY. The token is not printed. Without
+those, the run stops if the names do not already point at this machine.
 EOF
 }
 
@@ -721,6 +732,295 @@ api_tls_domains() {
   printf '%s\n' "$domains"
 }
 
+# Publish the names the dashboard and the certificate use. DevAgents and the
+# older -api name are DNS-only, because the client connects to :8080 on this
+# machine. CLIProxy is proxied and the shared origin rule sends it to :8317.
+sync_public_dns() {
+  local label
+  label="$(dns_label "$COMPANY_NAME")"
+  if [[ -z "$label" ]]; then
+    echo "refuse: company name does not make a DNS label" >&2
+    exit 1
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    local zone
+    for zone in $API_TLS_ZONES; do
+      log "dry-run: DNS ${label}-devagents.${zone} and ${label}-api.${zone} -> this machine"
+      if [[ "$CLIPROXY_PUBLIC" == "1" ]]; then
+        log "dry-run: DNS ${label}-cliproxy.${zone} proxied, origin :8317"
+      fi
+    done
+    return 0
+  fi
+  python3 - "$label" "$CLIPROXY_PUBLIC" "$COMPANY_NAME" $API_TLS_ZONES <<'CLOUDFLARE_PY'
+import ipaddress, json, os, random, re, socket, struct, sys, urllib.error, urllib.request
+
+label, cliproxy_public, company = sys.argv[1], sys.argv[2], sys.argv[3]
+zones = sys.argv[4:]
+ORIGIN_RULE = "TAGGY-3505 company cliproxy -> :8317"
+SSL_RULE = "TAGGY-3505 company cliproxy plain-http origin"
+API = "https://api.cloudflare.com/client/v4"
+
+def log(msg):
+    print(msg, flush=True)
+
+def refuse(msg):
+    print("refuse: " + msg, file=sys.stderr)
+    raise SystemExit(1)
+
+def public_ipv4():
+    route = os.popen("ip -4 route get 1.1.1.1").read().split()
+    ip = route[route.index("src") + 1] if "src" in route else ""
+    try:
+        if ipaddress.ip_address(ip).is_global:
+            return ip
+    except ValueError:
+        pass
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=10) as response:
+            ip = response.read().decode().strip()
+        if ipaddress.ip_address(ip).is_global:
+            return ip
+    except (OSError, ValueError):
+        pass
+    refuse("could not find this machine's public IPv4")
+
+def auth_headers():
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    email = os.environ.get("CLOUDFLARE_EMAIL", "").strip()
+    key = os.environ.get("CLOUDFLARE_API_KEY", "").strip()
+    if token:
+        return {"Authorization": "Bearer " + token}
+    if email and key:
+        return {"X-Auth-Email": email, "X-Auth-Key": key}
+    return None
+
+def cf(method, path, body=None, headers=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        API + path, data=data, method=method,
+        headers={"Accept": "application/json", "Content-Type": "application/json", **headers},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=40) as response:
+            payload = json.loads(response.read().decode())
+            return response.status, payload
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = {"success": False, "errors": [{"message": raw[:180]}]}
+        return exc.code, payload
+
+def cf_ok(method, path, body, headers, what):
+    status, payload = cf(method, path, body, headers)
+    if payload.get("success"):
+        return payload
+    errs = [(e.get("code"), (e.get("message") or "")[:160]) for e in payload.get("errors") or []]
+    refuse(f"Cloudflare {what} failed ({status}) {errs}")
+
+def read_name(data, offset):
+    labels = []
+    jumped = False
+    end = offset
+    hops = 0
+    while True:
+        if offset >= len(data):
+            raise ValueError("truncated dns name")
+        length = data[offset]
+        if length == 0:
+            if not jumped:
+                end = offset + 1
+            return ".".join(labels), end
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data):
+                raise ValueError("truncated dns pointer")
+            if not jumped:
+                end = offset + 2
+            offset = ((length & 0x3F) << 8) | data[offset + 1]
+            jumped = True
+            hops += 1
+            if hops > 20:
+                raise ValueError("dns pointer loop")
+            continue
+        offset += 1
+        labels.append(data[offset:offset + length].decode())
+        offset += length
+        if not jumped:
+            end = offset
+
+def query(name, server, qtype):
+    header = struct.pack(">HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 0)
+    question = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    question += b"\x00" + struct.pack(">HH", qtype, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(5)
+    sock.sendto(header + question, (server, 53))
+    data, _ = sock.recvfrom(2048)
+    if len(data) < 12:
+        return []
+    _rid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if flags & 0xF:
+        return []
+    _name, i = read_name(data, 12)
+    i += 4
+    for _ in range(qd - 1):
+        _name, i = read_name(data, i)
+        i += 4
+    answers = []
+    for _ in range(an):
+        _name, i = read_name(data, i)
+        typ, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[i:i + 10])
+        i += 10
+        rdata = data[i:i + rdlen]
+        start = i
+        i += rdlen
+        if typ == qtype:
+            if qtype == 1 and rdlen == 4:
+                answers.append(".".join(str(b) for b in rdata))
+            elif qtype == 2:
+                host, _ = read_name(data, start)
+                answers.append(host)
+    return answers
+
+def a_records(name, server):
+    return query(name, server, 1)
+
+def nameservers(zone):
+    return query(zone, "1.1.1.1", 2)
+
+def auth_a(name, zone):
+    found = []
+    for ns in nameservers(zone):
+        ips = a_records(ns.rstrip("."), "1.1.1.1")
+        if not ips:
+            continue
+        found = a_records(name, ips[0])
+        break
+    return found
+
+def names_already_here(ip):
+    missing = []
+    for zone in zones:
+        dev = f"{label}-devagents.{zone}"
+        got = auth_a(dev, zone)
+        if ip not in got:
+            missing.append(f"{dev} ({', '.join(got) or 'no A record'})")
+        api = f"{label}-api.{zone}"
+        got = auth_a(api, zone)
+        if ip not in got:
+            missing.append(f"{api} ({', '.join(got) or 'no A record'})")
+        if cliproxy_public == "1":
+            host = f"{label}-cliproxy.{zone}"
+            if not auth_a(host, zone):
+                missing.append(f"{host} (no A record)")
+    return missing
+
+def ensure_record(headers, zone_id, name, ip, proxied):
+    payload = cf_ok("GET", f"/zones/{zone_id}/dns_records?name={name}", None, headers, f"read {name}")
+    existing = payload.get("result") or []
+    ours = [rec for rec in existing if rec.get("type") == "A" and rec.get("content") == ip]
+    others = [rec for rec in existing if rec not in ours]
+    if others:
+        shown = ", ".join(f"{rec.get('type')} {rec.get('content')}" for rec in others)
+        refuse(f"{name} already points elsewhere ({shown})")
+    body = {
+        "type": "A", "name": name, "content": ip, "proxied": proxied, "ttl": 1,
+        "comment": f"company_setup {company}",
+    }
+    if not ours:
+        cf_ok("POST", f"/zones/{zone_id}/dns_records", body, headers, f"create {name}")
+        log(f"create {name} proxied={proxied}")
+        return
+    rec = ours[0]
+    if bool(rec.get("proxied")) == proxied:
+        log(f"keep {name}")
+        return
+    cf_ok("PUT", f"/zones/{zone_id}/dns_records/{rec['id']}", body, headers, f"update {name}")
+    log(f"update {name} proxied={proxied}")
+
+def hosts_of(expression):
+    return re.findall(r'"([^"]+)"', expression or "")
+
+def merge_host(headers, zone_id, phase, description, host, rule_body):
+    status, payload = cf("GET", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", None, headers)
+    ruleset = payload.get("result") or {}
+    if status == 404 or not ruleset:
+        rule = {**rule_body, "description": description, "enabled": True,
+                "expression": f'(http.host in {{"{host}"}})'}
+        cf_ok("PUT", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint",
+              {"rules": [rule]}, headers, f"create {phase} rule")
+        log(f"add {phase} {host}")
+        return
+    if not payload.get("success"):
+        errs = [(e.get("code"), (e.get("message") or "")[:160]) for e in payload.get("errors") or []]
+        refuse(f"Cloudflare read {phase} failed ({status}) {errs}")
+    current = next((rule for rule in ruleset.get("rules") or [] if rule.get("description") == description), None)
+    before = hosts_of(current.get("expression") or "") if current else []
+    if host in before:
+        log(f"keep {phase} {host}")
+        return
+    hosts = sorted(set(before + [host]))
+    expression = "(http.host in {" + " ".join(f'"{item}"' for item in hosts) + "})"
+    rule = {**rule_body, "description": description, "enabled": True, "expression": expression}
+    if current:
+        cf_ok("PATCH", f"/zones/{zone_id}/rulesets/{ruleset['id']}/rules/{current['id']}",
+              rule, headers, f"patch {phase}")
+    else:
+        cf_ok("POST", f"/zones/{zone_id}/rulesets/{ruleset['id']}/rules",
+              rule, headers, f"add {phase} rule")
+    payload = cf_ok("GET", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", None, headers, f"read back {phase}")
+    again = next((rule for rule in (payload.get("result") or {}).get("rules") or []
+                  if rule.get("description") == description), None)
+    after = hosts_of((again or {}).get("expression") or "")
+    missing = [item for item in before if item not in after]
+    if host not in after or missing:
+        if current:
+            restore = {**rule_body, "description": description, "enabled": True,
+                       "expression": current.get("expression")}
+            cf("PATCH", f"/zones/{zone_id}/rulesets/{ruleset['id']}/rules/{current['id']}", restore, headers)
+        refuse(f"{phase} rule lost existing hosts: {', '.join(missing) or host}")
+    log(f"add {phase} {host}")
+
+ip = public_ipv4()
+log(f"public ipv4 {ip}")
+headers = auth_headers()
+if headers is None:
+    missing = names_already_here(ip)
+    if missing:
+        refuse("public DNS is missing and no Cloudflare credential is set. Export "
+               "CLOUDFLARE_API_TOKEN, or CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY, and run again. "
+               + "; ".join(missing))
+    log("public DNS already points here")
+    raise SystemExit(0)
+
+zone_ids = {}
+for zone in zones:
+    payload = cf_ok("GET", f"/zones?name={zone}", None, headers, f"find {zone}")
+    found = payload.get("result") or []
+    if not found:
+        refuse(f"Cloudflare token cannot see zone {zone}")
+    zone_ids[zone] = str(found[0]["id"])
+
+for zone in zones:
+    zid = zone_ids[zone]
+    ensure_record(headers, zid, f"{label}-devagents.{zone}", ip, False)
+    ensure_record(headers, zid, f"{label}-api.{zone}", ip, False)
+    if cliproxy_public != "1":
+        continue
+    host = f"{label}-cliproxy.{zone}"
+    ensure_record(headers, zid, host, ip, True)
+    merge_host(headers, zid, "http_request_origin", ORIGIN_RULE, host,
+               {"action": "route", "action_parameters": {"origin": {"port": 8317}}})
+    ssl = (cf_ok("GET", f"/zones/{zid}/settings/ssl", None, headers, f"{zone} ssl")
+           .get("result") or {}).get("value")
+    if ssl not in {"off", "flexible"}:
+        merge_host(headers, zid, "http_config_settings", SSL_RULE, host,
+                   {"action": "set_config", "action_parameters": {"ssl": "flexible"}})
+CLOUDFLARE_PY
+}
+
 setup_api_tls() {
   if [[ "$API_TLS" != "1" ]]; then
     log "skip API TLS (API_TLS=$API_TLS)"
@@ -975,6 +1275,7 @@ if [[ "$API_ENV_CHANGED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
   systemctl restart subjective-devagents-fastapi.service
 fi
 verify_services
+sync_public_dns
 setup_api_tls
 install_update_timer
 
@@ -987,4 +1288,4 @@ log "company repo: clone it into ${COMPANY_CLONE:-/<company>/<company>} (dashboa
 log "updates: subjective-devagents-update.timer follows the tested 'stable' tag (journalctl -t devagents-update)"
 log "still manual: provider login into $PROXY_DIR/auths"
 log "API: https://<company>-devagents.<zone>:8080 (Let's Encrypt; subjective-api-tls.timer retries until DNS resolves)"
-log "public DNS + Cloudflare :8317 rule: provision_server.py (https://<company>-cliproxy.<zone>)"
+log "public DNS: <company>-devagents.<zone>, <company>-api.<zone>, and proxied <company>-cliproxy.<zone> -> :8317"

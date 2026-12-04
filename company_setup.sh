@@ -66,6 +66,7 @@ set -euo pipefail
 GIT_ORG="${GIT_ORG:-https://github.com/Subjective-Technologies}"
 SUBJECTIVE_ROOT="${SUBJECTIVE_ROOT:-/subjective}"
 COMPANY_FILE="${COMPANY_FILE:-/company_name}"
+COMPANY_GUARD="${COMPANY_GUARD:-/usr/local/sbin/subjective-require-company-name}"
 SETUP_USER="${SETUP_USER:-subjective}"
 ENV_FILE="${ENV_FILE:-/etc/subjective-devagents-fastapi.env}"
 MGMT_KEY_FILE="${MGMT_KEY_FILE:-/etc/cli-proxy-api.management-key}"
@@ -693,6 +694,7 @@ Group=$(id -gn "$SETUP_USER" 2>/dev/null || echo "$SETUP_USER")
 WorkingDirectory=${PROXY_DIR}
 Environment=HOME=/home/${SETUP_USER}
 Environment=FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}
+ExecStartPre=${COMPANY_GUARD}
 ExecStart=${PROXY_BIN} --config ${PROXY_CONFIG}
 Restart=on-failure
 RestartSec=5
@@ -720,6 +722,7 @@ User=${SETUP_USER}
 Group=$(id -gn "$SETUP_USER" 2>/dev/null || echo "$SETUP_USER")
 WorkingDirectory=${API_DIR}
 EnvironmentFile=${ENV_FILE}
+ExecStartPre=${COMPANY_GUARD}
 ExecStart=${RUNNER}
 Restart=on-failure
 RestartSec=5
@@ -760,6 +763,9 @@ start_unit() {
       if [[ "$PROXY_FIREBASE_CHANGED" -eq 1 ]]; then
         why="${why:+$why, }firebase project"
       fi
+    fi
+    if [[ "$COMPANY_GUARD_CHANGED" -eq 1 ]]; then
+      why="${why:+$why, }company name guard"
     fi
     if [[ -n "$why" ]]; then
       log "restart $unit ($why)"
@@ -818,6 +824,16 @@ verify_services() {
   fi
   if ! wait_http "$api_url" "${api_extra[@]}"; then
     journalctl -u subjective-devagents-fastapi.service -n 40 --no-pager >&2 || true
+    exit 1
+  fi
+  local cfg="${api_url%/healthz}/api/auth/config"
+  local body
+  if ! body="$(curl -fsS --max-time 8 "${api_extra[@]}" "$cfg")"; then
+    echo "refuse: API /api/auth/config did not answer" >&2
+    exit 1
+  fi
+  if ! COMPANY_NAME="$COMPANY_NAME" python3 -c 'import json,os,sys; got=str(json.loads(sys.stdin.read()).get("companyName") or "").strip(); sys.exit(0 if got==os.environ["COMPANY_NAME"].strip() else 1)' <<<"$body"; then
+    echo "refuse: API company name is not '$COMPANY_NAME'. Write that name to $COMPANY_FILE and restart subjective-devagents-fastapi.service." >&2
     exit 1
   fi
 }
@@ -900,6 +916,54 @@ enforce_coordination_callbacks() {
     log "fix  $ENV_FILE SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN (not printed)"
   fi
   chmod 600 "$ENV_FILE"
+}
+
+write_company_guard() {
+  log "write $COMPANY_GUARD"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  cat >"$COMPANY_GUARD" <<'EOF'
+#!/bin/bash
+# DevAgents and CLIProxy read /company_name when their env override is empty.
+# Without that name they still listen, and every sign-in is refused.
+set -euo pipefail
+file="${COMPANY_FILE:-/company_name}"
+if [[ -n "${SUBJECTIVE_DEVAGENTS_COMPANY_NAME:-}" || -n "${CLIPROXY_COMPANY_NAME:-}" ]]; then
+  exit 0
+fi
+if [[ -f "$file" ]]; then
+  name="$(head -n 1 "$file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [[ -n "$name" ]]; then
+    exit 0
+  fi
+fi
+echo "refuse: no company name. Write one line to $file before starting this service." >&2
+exit 1
+EOF
+  chmod 755 "$COMPANY_GUARD"
+}
+
+# A unit installed before this check starts with an empty company name and
+# then rejects every dashboard sign-in. Re-running setup adds the guard.
+COMPANY_GUARD_CHANGED=0
+enforce_company_guard() {
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+  local unit dest
+  for unit in cli-proxy-api.service subjective-devagents-fastapi.service; do
+    dest="/etc/systemd/system/$unit"
+    [[ -f "$dest" ]] || continue
+    if grep -q "^ExecStartPre=${COMPANY_GUARD}$" "$dest"; then
+      continue
+    fi
+    if ! grep -q '^ExecStart=' "$dest"; then
+      echo "refuse: $dest has no ExecStart; cannot add the company-name guard" >&2
+      exit 1
+    fi
+    sed -i "/^ExecStart=/i ExecStartPre=${COMPANY_GUARD}" "$dest"
+    COMPANY_GUARD_CHANGED=1
+    log "fix  $dest company-name guard"
+  done
 }
 
 enforce_cliproxy_firebase() {
@@ -1482,7 +1546,9 @@ enforce_firebase_project
 enforce_coordination_callbacks
 write_proxy_config
 write_runner
+write_company_guard
 install_units
+enforce_company_guard
 enforce_cliproxy_firebase
 start_unit "cli-proxy-api.service" 8317
 start_unit "subjective-devagents-fastapi.service" 8080

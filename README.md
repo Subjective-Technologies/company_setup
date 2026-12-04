@@ -26,7 +26,7 @@ Preview the plan without changing the machine:
 sudo ./company_setup.sh --dry-run "Company Name"
 ```
 
-Running it again keeps existing checkouts, the generated key, and unit files that already belong to this tree. CLIProxy is compiled from `services/CLIProxyAPI`. A binary that is not that Firebase build is replaced. The upstream CLIProxy release is not downloaded.
+Running it again keeps existing checkouts, the generated key, and unit files that already belong to this tree. Both services refuse to start when `/company_name` is missing and no company-name environment variable is set. Re-running setup adds that check to a unit that was installed without it. CLIProxy is compiled from `services/CLIProxyAPI`. A binary that is not that Firebase build is replaced. The upstream CLIProxy release is not downloaded.
 
 Check the install after it finishes. This is read-only and exits 0 only when the files, git checkouts, and both services are healthy:
 

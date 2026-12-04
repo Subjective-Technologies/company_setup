@@ -15,6 +15,7 @@ set -u
 
 SUBJECTIVE_ROOT="${SUBJECTIVE_ROOT:-/subjective}"
 COMPANY_FILE="${COMPANY_FILE:-/company_name}"
+COMPANY_GUARD="${COMPANY_GUARD:-/usr/local/sbin/subjective-require-company-name}"
 SETUP_USER="${SETUP_USER:-subjective}"
 ENV_FILE="${ENV_FILE:-/etc/subjective-devagents-fastapi.env}"
 MGMT_KEY_FILE="${MGMT_KEY_FILE:-/etc/cli-proxy-api.management-key}"
@@ -308,6 +309,11 @@ check_unit() {
     fail "$unit does not reference $marker"
   else
     ok "$unit references its program"
+  fi
+  if grep -q "^ExecStartPre=${COMPANY_GUARD}$" "$unit_path"; then
+    ok "$unit refuses to start without a company name"
+  else
+    fail "$unit can start with no company name; re-run company_setup.sh"
   fi
   if systemctl is-enabled --quiet "$unit"; then
     ok "$unit enabled"
@@ -736,6 +742,11 @@ if [[ -x "$RUNNER" ]]; then
   ok "API runner $RUNNER"
 else
   fail "API runner missing: $RUNNER"
+fi
+if [[ -x "$COMPANY_GUARD" ]]; then
+  ok "company-name guard $COMPANY_GUARD"
+else
+  fail "company-name guard missing: $COMPANY_GUARD (re-run company_setup.sh)"
 fi
 check_unit "cli-proxy-api.service" "$PROXY_BIN"
 check_unit "subjective-devagents-fastapi.service" "$RUNNER"

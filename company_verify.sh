@@ -75,6 +75,11 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+# Checks run commands as $SETUP_USER, who cannot enter root's folders. Started from
+# /root/company_setup, git as that user stops at "failed to stat" and a good install
+# reports a failure. Every path here is absolute, so run from /.
+cd / || exit 1
+
 mode_of() { stat -c '%a' "$1" 2>/dev/null || echo missing; }
 owner_of() { stat -c '%U' "$1" 2>/dev/null || echo missing; }
 

@@ -5,6 +5,7 @@
 # Usage:
 #   sudo company_setup.sh <company_name>
 #   company_setup.sh --dry-run <company_name>
+#   sudo company_setup.sh --ai-agents-only <company_name>
 #
 # Writes the company name to /company_name.
 # Creates /subjective and clones only what those two services execute:
@@ -17,6 +18,21 @@
 #
 #   cli-proxy-api.service                   0.0.0.0:8317
 #   subjective-devagents-fastapi.service    0.0.0.0:8080
+#
+# and, unless AI_AGENTS=0, a third one that listens on no port:
+#
+#   worktwins-ai-agents.service             services/worktwins_ai_agents, as root
+#
+# It turns the company AI users' DevAgents chats into WorkFootPrints, all the
+# time, and submits them to the semantizer while a collaborator's DevAgents
+# session is alive: DevAgents hands the verified token to
+# /subjective/data/worktwins_ai_agents/session/. The server keeps no long-lived
+# credential. One service serves every AI user of the company. Text goes through
+# this server's CLIProxy; vectors come from a local MiniLM. No local language
+# model is installed. The company id is the API env's COORDINATION_COMPANY_ID
+# (or WORKTWINS_COMPANY_ID for this run). Code is in
+# /subjective/services/worktwins_ai_agents, data in
+# /subjective/data/worktwins_ai_agents (mode 700, never removed by a re-run).
 #
 # The web dashboard reaches CLIProxy through Cloudflare at
 # https://<company>-cliproxy.<zone>. This script publishes that name, the
@@ -99,6 +115,21 @@ PROXY_BIN="${PROXY_DIR}/bin/cli-proxy-api"
 PROXY_CONFIG="${PROXY_DIR}/config.yaml"
 RUNNER="${API_DIR}/run-systemd.sh"
 
+# worktwins-ai-agents: AI users' WorkFootPrints. AI_AGENTS=0 skips it.
+AI_AGENTS="${AI_AGENTS:-1}"
+AI_DIR="${SUBJECTIVE_ROOT}/services/worktwins_ai_agents"
+AI_BIN="${AI_DIR}/.venv/bin/worktwins-ai-agents"
+# Service data lives in /subjective/data/<service> (a volume once this runs in Docker).
+DATA_DIR="${SUBJECTIVE_ROOT}/data"
+AI_STATE="${AI_STATE:-${DATA_DIR}/worktwins_ai_agents}"
+AI_SESSION_DIR="${AI_STATE}/session"
+AI_CONFIG="${AI_STATE}/config.env"
+AI_UNIT="worktwins-ai-agents.service"
+AI_COMPANY_ID=""
+AI_COMPANY_SOURCE=""
+AI_ENV_CHANGED=0
+AI_UNIT_CHANGED=0
+
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
 
 MODEL_CLAUDE="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_CLAUDE:-claude-sonnet-4-5-20250929}"
@@ -108,10 +139,11 @@ MODEL_KIMI="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_KIMI:-kimi-k2.8-code}"
 PUBLIC_API="${SUBJECTIVE_DEVAGENTS_PUBLIC_API-}"
 
 DRY_RUN=0
+AI_ONLY=0
 
 usage() {
   cat <<'EOF'
-Usage: company_setup.sh [--dry-run] <company_name>
+Usage: company_setup.sh [--dry-run] [--ai-agents-only] <company_name>
 
 Write <company_name> to /company_name, clone the DevAgents API and CLIProxy
 into /subjective, and install both as systemd services. A real run needs root.
@@ -121,12 +153,17 @@ our fork. The full Subjective monorepo at /subjective is never modified.
 Public names are published when CLOUDFLARE_API_TOKEN is set, or both
 CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY. The token is not printed. Without
 those, the run stops if the names do not already point at this machine.
+
+--ai-agents-only installs or updates only worktwins-ai-agents.service on a
+machine that already runs DevAgents (also one whose /subjective is the full
+monorepo). DNS, certificates, DevAgents and CLIProxy are not touched.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|--dry-run) DRY_RUN=1; shift ;;
+    --ai-agents-only) AI_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*)
@@ -1493,6 +1530,185 @@ UNIT
   log "ok   subjective-devagents-update.timer enabled"
 }
 
+# ---------------------------------------------------------------------------
+# worktwins-ai-agents
+# ---------------------------------------------------------------------------
+
+valid_company_id() {
+  [[ "$1" =~ ^company_[A-Za-z0-9]{1,64}$ && ! "$1" =~ ^company_x+$ ]]
+}
+
+# The company id, in this order: WORKTWINS_COMPANY_ID in this run's environment,
+# the data folder's config.env, the API env's COORDINATION_COMPANY_ID, and
+# SUBJECTIVE_WORKFLOW_COMPANY from the company repository's .env.
+resolve_ai_company_id() {
+  local candidate source
+  AI_COMPANY_ID=""
+  AI_COMPANY_SOURCE=""
+  for source in run config api repo; do
+    case "$source" in
+      run) candidate="${WORKTWINS_COMPANY_ID:-}" ;;
+      config) candidate="$( { [[ -f "$AI_CONFIG" ]] && grep -m1 '^WORKTWINS_COMPANY_ID=' "$AI_CONFIG" | cut -d= -f2-; } || true )" ;;
+      api) candidate="$( { [[ -f "$ENV_FILE" ]] && env_value COORDINATION_COMPANY_ID; } || true )" ;;
+      repo) candidate="$(company_setting SUBJECTIVE_WORKFLOW_COMPANY || true)" ;;
+    esac
+    if valid_company_id "$candidate"; then
+      AI_COMPANY_ID="$candidate"
+      AI_COMPANY_SOURCE="$source"
+      return 0
+    fi
+  done
+}
+
+# Code venv (CPU torch from requirements.txt, no language model), the data folders
+# and the pinned MiniLM. The session folder belongs to the DevAgents user, which
+# writes the live session there; the service (root) reads it.
+install_ai_agents_venv() {
+  local py="$AI_DIR/.venv/bin/python" group
+  group="$(id -gn "$SETUP_USER" 2>/dev/null || echo "$SETUP_USER")"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "dry-run: $PYTHON_BIN -m venv $AI_DIR/.venv; pip install --no-deps -r requirements.txt; pip install --no-deps -e $AI_DIR"
+    log "dry-run: install -d -m 700 -o $SETUP_USER $AI_STATE $AI_SESSION_DIR; download the pinned MiniLM into $AI_STATE/hf"
+    return 0
+  fi
+  if [[ ! -f "$AI_DIR/requirements.txt" ]]; then
+    echo "refuse: $AI_DIR/requirements.txt is missing; the checkout is incomplete" >&2
+    exit 1
+  fi
+  if [[ ! -x "$py" ]]; then
+    "$PYTHON_BIN" -m venv "$AI_DIR/.venv"
+  fi
+  # Reinstall only when requirements.txt changed.
+  local stamp="$AI_DIR/.venv/.requirements.sha256" want
+  want="$(sha256sum "$AI_DIR/requirements.txt" | cut -d' ' -f1)"
+  if [[ "$(cat "$stamp" 2>/dev/null)" != "$want" ]]; then
+    log "pip install -r $AI_DIR/requirements.txt"
+    "$py" -m pip install -q -U pip
+    # requirements.txt is the whole tested set (pip freeze), so install it as is:
+    # with dependency resolution, pip refuses the git-pinned logger package that
+    # the data source package also asks for by bare URL.
+    "$py" -m pip install -q --no-deps -r "$AI_DIR/requirements.txt"
+    printf '%s\n' "$want" >"$stamp"
+  fi
+  if [[ ! -x "$AI_BIN" ]]; then
+    "$py" -m pip install -q --no-deps -e "$AI_DIR"
+  fi
+  [[ -d "$DATA_DIR" ]] || install -d -o "$SETUP_USER" -g "$group" -m 755 "$DATA_DIR"
+  install -d -o "$SETUP_USER" -g "$group" -m 700 "$AI_STATE" "$AI_SESSION_DIR"
+  chown "$SETUP_USER:$group" "$AI_STATE" "$AI_SESSION_DIR"
+  chmod 700 "$AI_STATE" "$AI_SESSION_DIR"
+  # The embedding model the semantizer's compatibility id names. Already present: no download.
+  if ! (cd "$AI_STATE" && HF_HOME="$AI_STATE/hf" "$py" -m worktwins_ai_agents.footprint install-embedding-model >/dev/null); then
+    echo "fail: could not install the MiniLM embedding model into $AI_STATE/hf" >&2
+    exit 1
+  fi
+  log "venv $py (data $AI_STATE, MiniLM in $AI_STATE/hf)"
+}
+
+# Nothing to write when the API env has the company id. Otherwise the id found for
+# this run goes to config.env, the service's optional overrides (no secrets).
+write_ai_agents_config() {
+  if [[ -z "$AI_COMPANY_ID" ]]; then
+    log "warn no company id: $AI_UNIT not started. Re-run once the API env has COORDINATION_COMPANY_ID (clone the company repository), or with WORKTWINS_COMPANY_ID=company_... (dashboard: Companies)."
+    return 0
+  fi
+  if [[ "$AI_COMPANY_SOURCE" == "api" || "$AI_COMPANY_SOURCE" == "config" ]]; then
+    log "company id $AI_COMPANY_ID ($([[ "$AI_COMPANY_SOURCE" == api ]] && echo "$ENV_FILE" || echo "$AI_CONFIG"))"
+    return 0
+  fi
+  log "write $AI_CONFIG WORKTWINS_COMPANY_ID=$AI_COMPANY_ID"
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+  if [[ -f "$AI_CONFIG" ]]; then
+    sed -i '/^WORKTWINS_COMPANY_ID=/d' "$AI_CONFIG"
+  else
+    printf '# Optional overrides for worktwins-ai-agents (see systemd/config.env.example). No secrets.\n' >"$AI_CONFIG"
+  fi
+  printf 'WORKTWINS_COMPANY_ID=%s\n' "$AI_COMPANY_ID" >>"$AI_CONFIG"
+  chmod 600 "$AI_CONFIG"
+  AI_ENV_CHANGED=1
+}
+
+# The unit file comes from the checkout (systemd/worktwins-ai-agents.service), with
+# its paths set to this machine's. Our own unit is replaced when the checkout's copy
+# changed; a unit for another tree is refused.
+install_ai_agents_unit() {
+  local src="$AI_DIR/systemd/$AI_UNIT" dest="/etc/systemd/system/$AI_UNIT" body
+  if [[ ! -f "$src" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log "dry-run: write $dest from $src"
+      return 0
+    fi
+    echo "refuse: $src is missing; the checkout is incomplete" >&2
+    exit 1
+  fi
+  body="$(sed -e "s#/subjective/services/worktwins_ai_agents#${AI_DIR}#g" \
+              -e "s#/subjective/data/worktwins_ai_agents#${AI_STATE}#g" "$src")"
+  if [[ -f "$dest" ]]; then
+    if ! grep -F -q "$AI_BIN" "$dest"; then
+      echo "refuse: $dest already exists and does not belong to $SUBJECTIVE_ROOT" >&2
+      exit 1
+    fi
+    if [[ "$(cat "$dest")" == "$body" ]]; then
+      log "keep $dest"
+      return 0
+    fi
+    log "update $dest (the checkout's unit changed)"
+  else
+    log "write $dest"
+  fi
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+  printf '%s\n' "$body" >"$dest"
+  chmod 644 "$dest"
+  AI_UNIT_CHANGED=1
+}
+
+start_ai_agents() {
+  if [[ -z "$AI_COMPANY_ID" ]]; then
+    log "skip starting $AI_UNIT (no company id)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "dry-run: systemctl enable --now $AI_UNIT"
+    return 0
+  fi
+  systemctl daemon-reload
+  if systemctl is-active --quiet "$AI_UNIT"; then
+    if [[ "$AI_UNIT_CHANGED" -eq 1 || "$AI_ENV_CHANGED" -eq 1 ]]; then
+      log "restart $AI_UNIT (unit or env changed)"
+      systemctl restart "$AI_UNIT"
+    else
+      log "active $AI_UNIT"
+    fi
+  else
+    systemctl enable --now "$AI_UNIT"
+    log "ok   $AI_UNIT enabled and started"
+  fi
+  # Processing needs nothing more. Posting waits for a collaborator's DevAgents session.
+  local live
+  live="$( cd "$AI_STATE" && WORKTWINS_AI_AGENTS_STATE="$AI_STATE" "$AI_BIN" status 2>/dev/null \
+    | python3 -c 'import json,sys; print("yes" if json.load(sys.stdin).get("live_session",{}).get("live") else "no")' 2>/dev/null || echo unknown )"
+  if [[ "$live" == "yes" ]]; then
+    log "ok   $AI_UNIT has a live session; WorkFootPrints are being submitted"
+  else
+    log "note $AI_UNIT processes chats now; it submits WorkFootPrints while a collaborator uses this server's DevAgents through the dashboard"
+  fi
+  if [[ ! -f "$API_DIR/src/subjective_devagents_fastapi/ai_session_handoff.py" ]]; then
+    log "warn DevAgents in $API_DIR does not hand over sessions yet; subjective-devagents-update.timer brings it with the next 'stable' release"
+  fi
+}
+
+install_ai_agents() {
+  if [[ "$AI_AGENTS" != "1" ]]; then
+    log "skip worktwins-ai-agents (AI_AGENTS=$AI_AGENTS)"
+    return 0
+  fi
+  resolve_ai_company_id
+  install_ai_agents_venv
+  write_ai_agents_config
+  install_ai_agents_unit
+  start_ai_agents
+}
+
 foreign_unit() {
   local unit="$1"
   local marker="$2"
@@ -1503,9 +1719,38 @@ foreign_unit() {
   fi
 }
 
+# Only the AI users' service, on a machine already set up (or the monorepo server).
+# The only change below /subjective is services/worktwins_ai_agents.
+if [[ "$AI_ONLY" -eq 1 ]]; then
+  if [[ "$AI_AGENTS" != "1" ]]; then
+    echo "refuse: --ai-agents-only with AI_AGENTS=$AI_AGENTS" >&2
+    exit 2
+  fi
+  foreign_unit "$AI_UNIT" "$AI_BIN"
+  if [[ ! -f "$COMPANY_FILE" || ! -f "$ENV_FILE" ]]; then
+    echo "refuse: $COMPANY_FILE or $ENV_FILE is missing; run the full company_setup.sh first" >&2
+    exit 1
+  fi
+  read_company_file
+  if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+    echo "refuse: run as root so /etc, /var/lib and systemd can be written" >&2
+    exit 1
+  fi
+  log "company $COMPANY_NAME (worktwins-ai-agents only)"
+  ensure_python
+  clone_repo "worktwins_ai_agents.git" "services/worktwins_ai_agents"
+  install_ai_agents
+  log "done"
+  log "AI users: $AI_UNIT (code $AI_DIR, data $AI_STATE); status: $AI_BIN status"
+  exit 0
+fi
+
 refuse_monorepo
 foreign_unit "cli-proxy-api.service" "$PROXY_BIN"
 foreign_unit "subjective-devagents-fastapi.service" "$RUNNER"
+if [[ "$AI_AGENTS" == "1" ]]; then
+  foreign_unit "$AI_UNIT" "$AI_BIN"
+fi
 read_company_file
 
 if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
@@ -1535,6 +1780,9 @@ fi
 clone_repo "subjective_devagents_fastapi.git" "services/subjective_devagents_fastapi"
 clone_repo "CLIProxyAPI.git" "services/CLIProxyAPI"
 clone_repo "subjective_chat.git" "clients/desktop/subjective_chat"
+if [[ "$AI_AGENTS" == "1" ]]; then
+  clone_repo "worktwins_ai_agents.git" "services/worktwins_ai_agents"
+fi
 
 chown_tree
 prepare_company_clone
@@ -1560,6 +1808,7 @@ verify_services
 sync_public_dns
 setup_api_tls
 install_update_timer
+install_ai_agents
 
 log "done"
 log "services: cli-proxy-api.service on ${PROXY_HOST:-0.0.0.0}:8317, subjective-devagents-fastapi.service on :8080"
@@ -1571,3 +1820,6 @@ log "updates: subjective-devagents-update.timer follows the tested 'stable' tag 
 log "still manual: provider login into $PROXY_DIR/auths"
 log "API: https://<company>-devagents.<zone>:8080 (Let's Encrypt; subjective-api-tls.timer retries until DNS resolves)"
 log "public DNS: <company>-devagents.<zone>, <company>-api.<zone>, and proxied <company>-cliproxy.<zone> -> :8317"
+if [[ "$AI_AGENTS" == "1" ]]; then
+  log "AI users: $AI_UNIT (code $AI_DIR, data $AI_STATE); status: $AI_BIN status"
+fi

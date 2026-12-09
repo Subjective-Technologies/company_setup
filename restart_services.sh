@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# restart_services.sh — restart CLIProxy and the DevAgents API.
+# restart_services.sh — restart CLIProxy, the DevAgents API and worktwins-ai-agents.
 #
 # Usage:
 #   sudo ./restart_services.sh
@@ -10,6 +10,13 @@
 #
 #   cli-proxy-api.service                   0.0.0.0:8317
 #   subjective-devagents-fastapi.service    0.0.0.0:8080
+#   worktwins-ai-agents.service             no port (AI users' WorkFootPrints)
+#
+# worktwins-ai-agents is restarted last, after the API answers, because it reads
+# the DevAgents chats and sends text through CLIProxy. It listens on no port: it
+# counts as up when it is still active, without a restart, a few seconds later.
+# A server set up before company_setup.sh installed it gets a warning, not a
+# failure; run company_setup.sh --ai-agents-only there.
 #
 # A unit that has hit its start limit is reset first so this run can bring
 # it back. The script then waits until CLIProxy answers on :8317 and the
@@ -30,6 +37,9 @@ set -u
 
 PROXY_UNIT="${PROXY_UNIT:-cli-proxy-api.service}"
 API_UNIT="${API_UNIT:-subjective-devagents-fastapi.service}"
+AI_UNIT="${AI_UNIT:-worktwins-ai-agents.service}"
+AI_BIN="${AI_BIN:-/subjective/services/worktwins_ai_agents/.venv/bin/worktwins-ai-agents}"
+AI_STATE="${AI_STATE:-/subjective/data/worktwins_ai_agents}"
 TLS_CERT="${TLS_CERT:-/etc/subjective-devagents-fastapi/tls/fullchain.pem}"
 TLS_KEY="${TLS_KEY:-/etc/subjective-devagents-fastapi/tls/privkey.pem}"
 COMPANY_FILE="${COMPANY_FILE:-/company_name}"
@@ -39,9 +49,10 @@ usage() {
   cat <<'EOF'
 Usage: restart_services.sh
 
-Restart cli-proxy-api.service and subjective-devagents-fastapi.service.
-Run as root. A stopped unit is started. Exits 0 when both are active and
-answering, then prints their public links and systemctl status.
+Restart cli-proxy-api.service, subjective-devagents-fastapi.service and,
+when installed, worktwins-ai-agents.service. Run as root. A stopped unit is
+started. Exits 0 when all are active (and the first two answering), then
+prints their public links and systemctl status.
 EOF
 }
 
@@ -128,11 +139,39 @@ wait_api() {
   exit 1
 }
 
+AI_INSTALLED=0
+
+# Up when still active, with no automatic restart, a few seconds after the restart
+# (Restart=always would otherwise hide a crash). A live session is reported, not required.
+wait_ai_agents() {
+  local before after live
+  before="$(systemctl show -p NRestarts --value "$AI_UNIT")"
+  sleep 8
+  after="$(systemctl show -p NRestarts --value "$AI_UNIT")"
+  if ! systemctl is-active --quiet "$AI_UNIT" || [[ "$before" != "$after" ]]; then
+    echo "fail: $AI_UNIT did not stay up after restart" >&2
+    journalctl -u "$AI_UNIT" -n 40 --no-pager >&2 || true
+    exit 1
+  fi
+  log "ok   $AI_UNIT stayed up"
+  live="$( cd "$AI_STATE" 2>/dev/null && WORKTWINS_AI_AGENTS_STATE="$AI_STATE" "$AI_BIN" status 2>/dev/null \
+    | python3 -c 'import json,sys; print("yes" if json.load(sys.stdin).get("live_session",{}).get("live") else "no")' 2>/dev/null )"
+  if [[ "$live" == "yes" ]]; then
+    log "ok   $AI_UNIT has a live session; WorkFootPrints are being submitted"
+  else
+    log "note $AI_UNIT processes chats; it submits WorkFootPrints while a collaborator uses DevAgents through the dashboard"
+  fi
+}
+
 print_status() {
+  local units=("$PROXY_UNIT" "$API_UNIT")
+  [[ "$AI_INSTALLED" -eq 1 ]] && units+=("$AI_UNIT")
   log ""
-  log "status $PROXY_UNIT"
-  log "status $API_UNIT"
-  systemctl --no-pager --full status "$PROXY_UNIT" "$API_UNIT"
+  local unit
+  for unit in "${units[@]}"; do
+    log "status $unit"
+  done
+  systemctl --no-pager --full status "${units[@]}"
 }
 
 # Hostnames stay hyphenated, matching company_setup.sh. A space in
@@ -179,8 +218,15 @@ restart_unit "$PROXY_UNIT"
 wait_proxy
 restart_unit "$API_UNIT"
 wait_api
-
-log "services: $PROXY_UNIT and $API_UNIT restarted"
+if [[ -f "/etc/systemd/system/${AI_UNIT}" ]]; then
+  AI_INSTALLED=1
+  restart_unit "$AI_UNIT"
+  wait_ai_agents
+  log "services: $PROXY_UNIT, $API_UNIT and $AI_UNIT restarted"
+else
+  log "warn $AI_UNIT is not installed; run company_setup.sh --ai-agents-only"
+  log "services: $PROXY_UNIT and $API_UNIT restarted"
+fi
 print_status
 status_rc=$?
 print_links

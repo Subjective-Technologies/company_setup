@@ -42,6 +42,7 @@ Omit the name to accept whatever `/company_name` already contains. A service tha
 |---|---|
 | `cli-proxy-api.service` | `0.0.0.0:8317` |
 | `subjective-devagents-fastapi.service` | `0.0.0.0:8080` |
+| `worktwins-ai-agents.service` | no port |
 
 DevAgents is served at `https://<company>-devagents.<zone>:8080` for each zone (`subjectivetechnologies.com` and `worktwins.com`). `company_setup.sh` publishes those DNS records, then requests one Let's Encrypt certificate covering those names. Until they resolve, `subjective-api-tls.timer` retries the certificate every 15 minutes.
 
@@ -73,3 +74,48 @@ For HTTPS, put the certificate at `/etc/subjective-devagents-fastapi/tls/fullcha
 ## Chat API callbacks
 
 A channel run reports its progress to the Chat API. `company_setup.sh` writes `COORDINATION_COMPANY_ID`, `COORDINATION_CALLBACK_URL` and `SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN` into `/etc/subjective-devagents-fastapi.env`. It takes the company id and service token from `SUBJECTIVE_WORKFLOW_COMPANY` and `SUBJECTIVE_WORKFLOW_SERVICE_TOKEN`, either in its own environment or in the `.env` of the company repository cloned into `/<company>/<company>`. Without them DevAgents reports with the member's Firebase sign-in, and a run that outlives it fails with `invalid_token`. If the repository is cloned after setup, run the script again. `company_verify.sh` warns while any of the three is missing.
+
+## AI users' WorkFootPrints
+
+`company_setup.sh` also installs `worktwins-ai-agents.service`. It turns the company AI users' DevAgents chats into WorkFootPrints and submits them to the semantizer. The semantizer scores each AI user against every human and against the AI users of its own company only. One service serves every AI user on the machine and runs as root. `AI_AGENTS=0` skips it.
+
+### Layout on a company server
+
+```
+/company_name                                    company name
+/subjective/services/worktwins_ai_agents/        code: git checkout of worktwins_ai_agents (+ .venv)
+  subjective_workfootprint/                        submodule
+  plugins/…_datasource/                            submodule
+/subjective/data/worktwins_ai_agents/            data (mode 700, owned by subjective), never removed by a re-run
+  config.env                                       optional overrides, no secrets
+  session/session.json                             live session from DevAgents (mode 600, at most 1 hour)
+  hf/                                              pinned MiniLM
+  ai_users.json                                    cached AI user list
+  ai_<id>/                                         per AI user: atoms, transcripts, WorkFootPrints
+/<company>/<company>/workspace                   company workspace, never touched by this service
+/root/company_setup/                             these scripts
+```
+
+The service keeps code and data apart, so the checkout can become a Docker image and `/subjective/data/<service>` a volume. The only file outside these folders is the systemd unit in `/etc/systemd/system`.
+
+### How it runs
+
+- **Processing runs all the time and needs no sign-in.** Every chat is processed, from the first one, and each chat only once: progress is saved per AI user. Text goes through this machine's CLIProxy, with the client key read from `/etc/subjective-devagents-fastapi.env`. If no provider answers, the service falls back to stories built from the evidence alone. Vectors come from the pinned local MiniLM. Python packages are the exact versions in `requirements.txt`, with CPU-only torch. No local language model is installed.
+- **Posting needs a live session.** Each time a member's request to DevAgents passes its check (user id, Firebase token and company name), DevAgents writes that verified token to `session/session.json`. While the token is valid (at most an hour), the service refreshes the AI user list and submits every WorkFootPrint not sent yet. The semantizer checks that the person is a collaborator of the company. The server keeps no long-lived credential. Between sessions, WorkFootPrints wait on the server.
+- **First run.** The AI user list comes from the user service during the first live session and is cached after that. Until then, nothing is processed yet, and no chat is lost.
+- **Company id.** The service uses `COORDINATION_COMPANY_ID` from the API env, which setup writes when the company repository is cloned. Without it, run setup with `WORKTWINS_COMPANY_ID=company_...`: it writes the id to `config.env`. Without any id, the service is not started.
+
+### Re-runs, restart and checks
+
+- **Re-runs.** Running setup again keeps the checkout and the data. It reinstalls Python packages only when `requirements.txt` changed. It replaces the unit only when the checkout's copy changed, and then restarts the service.
+- **Existing servers.** On a server that already runs DevAgents, including one whose `/subjective` is the full monorepo, `company_setup.sh --ai-agents-only "Company Name"` installs or updates only this service. DNS, certificates, DevAgents and CLIProxy are not touched.
+- **Restart.** `restart_services.sh` restarts the service last, after CLIProxy and the DevAgents API answer, and checks that it stays up.
+- **Verify.** `company_verify.sh` (or `company_verify.sh --ai-agents-only`) checks:
+  - the checkout and its submodules, the virtualenv and MiniLM, and that no Qwen model is present
+  - both data folders (mode 700, owned by `subjective`)
+  - that DevAgents has the session hand-off
+  - the company id
+  - that the unit is enabled, active and running as root
+
+  It warns while there is no live session, no AI user list or no submission yet.
+- **Status.** `/subjective/services/worktwins_ai_agents/.venv/bin/worktwins-ai-agents status -v` shows the live session and each AI user's atoms and pending and submitted WorkFootPrints. Logs: `journalctl -u worktwins-ai-agents`.

@@ -5,6 +5,7 @@
 # Usage:
 #   sudo ./company_verify.sh
 #   sudo ./company_verify.sh cardnexia
+#   sudo ./company_verify.sh --ai-agents-only
 #
 # Read-only. Prints one line per check. Exits 0 when every required check
 # passes. A missing provider login is a warning: the services can be up
@@ -27,20 +28,32 @@ CHAT_DIR="${SUBJECTIVE_ROOT}/clients/desktop/subjective_chat"
 PROXY_BIN="${PROXY_DIR}/bin/cli-proxy-api"
 PROXY_CONFIG="${PROXY_DIR}/config.yaml"
 RUNNER="${API_DIR}/run-systemd.sh"
+AI_AGENTS="${AI_AGENTS:-1}"
+AI_DIR="${SUBJECTIVE_ROOT}/services/worktwins_ai_agents"
+AI_BIN="${AI_DIR}/.venv/bin/worktwins-ai-agents"
+AI_STATE="${AI_STATE:-${SUBJECTIVE_ROOT}/data/worktwins_ai_agents}"
+AI_SESSION_DIR="${AI_STATE}/session"
+AI_UNIT="worktwins-ai-agents.service"
 TLS_CERT="/etc/subjective-devagents-fastapi/tls/fullchain.pem"
 TLS_KEY="/etc/subjective-devagents-fastapi/tls/privkey.pem"
 API_TLS_ZONES="${API_TLS_ZONES:-subjectivetechnologies.com worktwins.com}"
 
+AI_ONLY=0
+if [[ "${1:-}" == "--ai-agents-only" ]]; then
+  AI_ONLY=1
+  shift
+fi
 EXPECTED_COMPANY="${1:-}"
 failures=0
 warnings=0
 
 usage() {
   cat <<'EOF'
-Usage: company_verify.sh [company_name]
+Usage: company_verify.sh [--ai-agents-only] [company_name]
 
-Check the DevAgents API and CLIProxy install. Run as root. Pass a company
+Check the DevAgents API, CLIProxy and worktwins-ai-agents install. Run as root. Pass a company
 name to require that /company_name contains that exact name.
+--ai-agents-only checks only worktwins-ai-agents.service.
 EOF
 }
 
@@ -48,7 +61,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
   exit 0
 fi
-if [[ $# -gt 1 ]]; then
+if [[ $# -gt 2 || ( $# -eq 2 && "$1" != "--ai-agents-only" ) ]]; then
   usage >&2
   exit 2
 fi
@@ -725,6 +738,152 @@ check_provider_logins() {
   fi
 }
 
+# worktwins-ai-agents: the AI users' WorkFootPrints (company_setup.sh, AI_AGENTS=0 skips).
+# Code in services/worktwins_ai_agents, data in data/worktwins_ai_agents. No live
+# session, no AI user list yet and nothing submitted yet are warnings: posting waits
+# for a collaborator's DevAgents session, and an AI user with no chats has nothing.
+check_ai_agents() {
+  if [[ "$AI_AGENTS" != "1" ]]; then
+    ok "worktwins-ai-agents skipped (AI_AGENTS=$AI_AGENTS)"
+    return
+  fi
+  check_git_repo "$AI_DIR" "AI agents"
+  [[ -d "$AI_DIR" ]] || return
+  local status line missing=0 count=0
+  status="$(git_as_root "$AI_DIR" submodule status 2>&1)"
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    count=$((count + 1))
+    if [[ "$line" == -* ]]; then
+      missing=1
+      fail "AI agents submodule not checked out: ${line#* }"
+    fi
+  done <<<"$status"
+  if [[ "$count" -lt 2 ]]; then
+    fail "AI agents submodules: expected workfootprint and the datasource, got $count"
+  elif [[ "$missing" -eq 0 ]]; then
+    ok "AI agents submodules checked out ($count)"
+  fi
+
+  if [[ ! -x "$AI_BIN" ]]; then
+    fail "AI agents command missing: $AI_BIN (re-run company_setup.sh)"
+    return
+  fi
+  if "$AI_DIR/.venv/bin/python" -c 'import torch, transformers, worktwins_ai_agents' >/dev/null 2>&1; then
+    ok "AI agents virtualenv imports torch, transformers and worktwins_ai_agents"
+  else
+    fail "AI agents virtualenv cannot import torch, transformers and worktwins_ai_agents"
+  fi
+  local model
+  model="$(cd /tmp && HF_HOME="$AI_STATE/hf" "$AI_DIR/.venv/bin/python" -m worktwins_ai_agents.footprint status 2>/dev/null \
+    | python3 -c 'import json,sys; e=json.loads(sys.stdin.readline()).get("embedding",{}); print(("yes " if e.get("installed") else "no ") + str(e.get("model_id","")))' 2>/dev/null)"
+  case "$model" in
+    yes*) ok "AI agents embedding model installed: ${model#yes }" ;;
+    *) fail "AI agents embedding model not installed in $AI_STATE/hf (re-run company_setup.sh)" ;;
+  esac
+  # No local language model on a company server.
+  if [[ -n "$(find "$AI_STATE/hf" -maxdepth 3 -iname '*qwen*' -print -quit 2>/dev/null)" ]]; then
+    fail "a Qwen model is present in $AI_STATE/hf; company servers use CLIProxy for text"
+  fi
+
+  local dir label
+  for dir in "$AI_STATE" "$AI_SESSION_DIR"; do
+    label="AI agents data"
+    [[ "$dir" == "$AI_SESSION_DIR" ]] && label="AI agents session folder"
+    if [[ ! -d "$dir" ]]; then
+      fail "$label missing: $dir (re-run company_setup.sh)"
+    # The setgid bit /subjective carries (2775) is inherited and harmless: compare the permissions only.
+    elif [[ "$(mode_of "$dir")" =~ ^2?700$ && "$(owner_of "$dir")" == "$SETUP_USER" ]]; then
+      ok "$label $dir mode 700 $SETUP_USER"
+    else
+      fail "$label $dir is mode $(mode_of "$dir") owner $(owner_of "$dir"), expected 700 $SETUP_USER"
+    fi
+  done
+  if [[ -f "$AI_SESSION_DIR/session.json" && "$(mode_of "$AI_SESSION_DIR/session.json")" != "600" ]]; then
+    fail "AI agents session file is mode $(mode_of "$AI_SESSION_DIR/session.json"), expected 600"
+  fi
+  if [[ -f "$API_DIR/src/subjective_devagents_fastapi/ai_session_handoff.py" ]]; then
+    ok "DevAgents hands member sessions to worktwins-ai-agents"
+  else
+    fail "DevAgents in $API_DIR has no session hand-off (ai_session_handoff.py); WorkFootPrints are never submitted. Update DevAgents (stable tag)."
+  fi
+
+  local summary
+  summary="$( cd "$AI_STATE" 2>/dev/null && WORKTWINS_AI_AGENTS_STATE="$AI_STATE" "$AI_BIN" status 2>/dev/null \
+    | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+s = d.get("live_session", {})
+print(d.get("company_id") or "-", "yes" if s.get("live") else "no", s.get("email") or "-",
+      d.get("ai_users", 0), d.get("pending", 0), d.get("submitted", 0))' 2>/dev/null )"
+  local company live email users pending sent
+  read -r company live email users pending sent <<<"${summary:-- unknown - 0 0 0}"
+  if [[ "$company" =~ ^company_[A-Za-z0-9]{1,64}$ ]]; then
+    ok "AI agents company id $company"
+    local coord
+    coord="$(env_value COORDINATION_COMPANY_ID)"
+    if [[ -n "$coord" && "$coord" != "$company" ]]; then
+      fail "AI agents company id $company differs from the API's COORDINATION_COMPANY_ID $coord"
+    fi
+  else
+    fail "AI agents has no company id: COORDINATION_COMPANY_ID in $ENV_FILE, or WORKTWINS_COMPANY_ID in $AI_STATE/config.env"
+  fi
+
+  local unit_path="/etc/systemd/system/$AI_UNIT"
+  if [[ ! -f "$unit_path" ]]; then
+    fail "unit file missing: $unit_path"
+  else
+    if grep -F -q "$AI_BIN" "$unit_path"; then
+      ok "$AI_UNIT references its program"
+    else
+      fail "$AI_UNIT does not reference $AI_BIN"
+    fi
+    if systemctl is-enabled --quiet "$AI_UNIT"; then
+      ok "$AI_UNIT enabled"
+    else
+      fail "$AI_UNIT is not enabled"
+    fi
+    if systemctl is-active --quiet "$AI_UNIT"; then
+      local user pid mem
+      user="$(systemctl show -p User --value "$AI_UNIT")"
+      pid="$(systemctl show -p MainPID --value "$AI_UNIT")"
+      mem="$(systemctl show -p MemoryCurrent --value "$AI_UNIT")"
+      [[ "$mem" =~ ^[0-9]+$ ]] || mem=0
+      if [[ "$user" == "root" && "$pid" != "0" ]]; then
+        ok "$AI_UNIT active pid $pid user root memory $(( ${mem:-0} / 1048576 )) MiB"
+      else
+        fail "$AI_UNIT active but user='$user' pid='$pid'"
+      fi
+    else
+      fail "$AI_UNIT is not active"
+    fi
+  fi
+
+  if [[ "$live" == "yes" ]]; then
+    ok "AI agents live session ($email): WorkFootPrints are being submitted"
+  else
+    warn "AI agents: no live session; WorkFootPrints are submitted while a collaborator uses this server's DevAgents through the dashboard"
+  fi
+  if [[ "$users" -eq 0 ]]; then
+    warn "AI agents: no AI user list yet; it is fetched during the first live session"
+  elif [[ "$sent" -gt 0 ]]; then
+    ok "AI agents: $users AI users, $sent with a submitted WorkFootPrint, $pending waiting"
+  else
+    warn "AI agents: $users AI users, no WorkFootPrint submitted yet ($pending waiting)"
+  fi
+}
+
+if [[ "$AI_ONLY" -eq 1 ]]; then
+  check_ai_agents
+  echo
+  if [[ "$failures" -eq 0 ]]; then
+    printf 'passed (%s warning(s))\n' "$warnings"
+    exit 0
+  fi
+  printf 'failed %s check(s), %s warning(s)\n' "$failures" "$warnings"
+  exit 1
+fi
+
 check_company
 check_user
 check_git_repo "$API_DIR" "DevAgents API"
@@ -758,6 +917,7 @@ check_proxy_remote
 check_company_clone
 check_update_timer
 check_provider_logins
+check_ai_agents
 
 echo
 if [[ "$failures" -eq 0 ]]; then

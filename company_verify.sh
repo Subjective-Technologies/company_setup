@@ -689,12 +689,25 @@ PY
   else
     fail "$SETUP_USER does not trust root-owned repositories; agent git calls fail with dubious ownership (worktree_observation_failed). Re-run company_setup.sh"
   fi
-  if [[ ! -d "$clone/.git" && ! -f "$clone/.git" ]]; then
-    warn "company repository not cloned into $clone yet"
+  # Convention: the company's code is always at /<company>/<company>/workspace, usually a
+  # symlink to the clone of its main repository. DevAgents runs agents there.
+  local workspace="$clone/workspace" repo
+  if [[ ! -d "$workspace" ]]; then
+    warn "company workspace $workspace missing: agents work in $(env_value SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE) instead (clone the company repository and link it as $workspace)"
     return
   fi
+  repo="$(readlink -f "$workspace")"
+  if [[ ! -e "$repo/.git" ]]; then
+    fail "company workspace $workspace ($repo) is not a git repository"
+    return
+  fi
+  if sudo -u "$SETUP_USER" git -C "$repo" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    ok "company workspace $workspace -> $repo; agents work there"
+  else
+    fail "$SETUP_USER cannot run git in the company workspace $repo"
+  fi
   local denied
-  denied="$(sudo -u "$SETUP_USER" find "$clone" -path "$clone/.git" -prune -o ! -type l ! -writable -print 2>/dev/null | head -n 3)"
+  denied="$(sudo -u "$SETUP_USER" find "$repo" -path "$repo/.git" -prune -o -path "$repo/.worktrees" -prune -o ! -type l ! -writable -print 2>/dev/null | head -n 3)"
   if [[ -n "$denied" ]]; then
     fail "company clone has files $SETUP_USER cannot write, e.g. ${denied//$'\n'/, } (re-run company_setup.sh)"
   else

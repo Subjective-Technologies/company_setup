@@ -901,6 +901,24 @@ enforce_firebase_project() {
   log "fix  $ENV_FILE FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID"
 }
 
+# The company's Key Vault lives on this server: DevAgents keeps the secrets in
+# $SUBJECTIVE_CHAT_HOME/key_vault.sqlite3, encrypted with this key, and serves them
+# to the dashboard's Key Vault page and to agents' tools. The key is generated once,
+# kept only in the root-only env file and never printed. Back up the env file and the
+# vault file together: without this key the stored secrets cannot be read.
+enforce_key_vault_key() {
+  [[ "$DRY_RUN" -eq 1 || ! -f "$ENV_FILE" ]] && return 0
+  if grep -q '^SUBJECTIVE_KEY_VAULT_KEY=.' "$ENV_FILE"; then
+    return 0
+  fi
+  local key
+  key="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  printf 'SUBJECTIVE_KEY_VAULT_KEY=%s\n' "$key" >>"$ENV_FILE"
+  unset key
+  API_ENV_CHANGED=1
+  log "fix  $ENV_FILE SUBJECTIVE_KEY_VAULT_KEY=<generated>"
+}
+
 # CLIProxy verifies the same Firebase project as DevAgents. A unit installed
 # before that check existed has no FIREBASE_PROJECT_ID, and then every
 # management sign-in is refused.
@@ -1792,6 +1810,7 @@ write_env_file
 enforce_public_api
 enforce_firebase_project
 enforce_coordination_callbacks
+enforce_key_vault_key
 write_proxy_config
 write_runner
 write_company_guard

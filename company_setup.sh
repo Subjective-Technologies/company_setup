@@ -140,10 +140,11 @@ PUBLIC_API="${SUBJECTIVE_DEVAGENTS_PUBLIC_API-}"
 
 DRY_RUN=0
 AI_ONLY=0
+CLONE_ONLY=0
 
 usage() {
   cat <<'EOF'
-Usage: company_setup.sh [--dry-run] [--ai-agents-only] <company_name>
+Usage: company_setup.sh [--dry-run] [--ai-agents-only | --company-clone-only] <company_name>
 
 Write <company_name> to /company_name, clone the DevAgents API and CLIProxy
 into /subjective, and install both as systemd services. A real run needs root.
@@ -157,6 +158,10 @@ those, the run stops if the names do not already point at this machine.
 --ai-agents-only installs or updates only worktwins-ai-agents.service on a
 machine that already runs DevAgents (also one whose /subjective is the full
 monorepo). DNS, certificates, DevAgents and CLIProxy are not touched.
+
+--company-clone-only sets up only /<company>/<company> on such a machine: its
+ACLs, git safe.directory, and the timer that keeps files root creates there
+writable by the agents. Nothing under /subjective is touched.
 EOF
 }
 
@@ -164,6 +169,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|--dry-run) DRY_RUN=1; shift ;;
     --ai-agents-only) AI_ONLY=1; shift ;;
+    --company-clone-only) CLONE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*)
@@ -1806,6 +1812,27 @@ foreign_unit() {
     exit 1
   fi
 }
+
+# Only /<company>/<company>, on a machine already set up (or the monorepo server).
+if [[ "$CLONE_ONLY" -eq 1 ]]; then
+  if [[ "$AI_ONLY" -eq 1 ]]; then
+    echo "refuse: --company-clone-only and --ai-agents-only are separate runs" >&2
+    exit 2
+  fi
+  if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+    echo "refuse: run as root so ACLs, git config and systemd can be written" >&2
+    exit 1
+  fi
+  if ! id "$SETUP_USER" >/dev/null 2>&1; then
+    echo "refuse: user $SETUP_USER does not exist; run the full company_setup.sh first" >&2
+    exit 1
+  fi
+  log "company $COMPANY_NAME (company clone only)"
+  prepare_company_clone
+  install_company_acl_fix
+  log "done"
+  exit 0
+fi
 
 # Only the AI users' service, on a machine already set up (or the monorepo server).
 # The only change below /subjective is services/worktwins_ai_agents.

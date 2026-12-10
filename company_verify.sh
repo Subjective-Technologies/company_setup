@@ -729,6 +729,100 @@ check_update_timer() {
   fi
 }
 
+# The company's Key Vault lives in DevAgents on this server (company_key_vault.py).
+# Checks the encryption key, that a same-UID shell cannot read it back out of the
+# running process, the vault file, the routes, and the dashboard's owner/admin check.
+check_key_vault() {
+  local key
+  key="$(env_value SUBJECTIVE_KEY_VAULT_KEY)"
+  if [[ -z "$key" ]]; then
+    fail "env SUBJECTIVE_KEY_VAULT_KEY is unset; the Key Vault cannot open (re-run company_setup.sh)"
+  elif [[ "$key" =~ ^[0-9a-fA-F]{64}$ || "$key" =~ ^[A-Za-z0-9_-]{43}=?$ ]]; then
+    ok "env SUBJECTIVE_KEY_VAULT_KEY is set (32-byte key)"
+  else
+    fail "env SUBJECTIVE_KEY_VAULT_KEY is not 64 hex digits or 32 bytes of base64url"
+  fi
+  if [[ -z "$(env_value COORDINATION_COMPANY_ID)" ]]; then
+    fail "Key Vault has no company: COORDINATION_COMPANY_ID is unset"
+  fi
+
+  # DevAgents drops the key from its environment and marks itself non-dumpable at
+  # startup, so /proc/<pid>/environ belongs to root and agent shells cannot read it.
+  local pids pid open=0
+  pids="$(ss -ltnpH 'sport = :8080' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)"
+  if [[ -z "$pids" ]]; then
+    fail "Key Vault seal not checked; no process listens on port 8080"
+  else
+    for pid in $pids; do
+      if sudo -u "$SETUP_USER" cat "/proc/$pid/environ" >/dev/null 2>&1; then
+        open=$((open + 1))
+      fi
+    done
+    if [[ "$open" -eq 0 ]]; then
+      ok "Key Vault key sealed: $SETUP_USER cannot read the DevAgents process environment"
+    else
+      fail "$SETUP_USER can read the DevAgents process environment; the Key Vault key is not sealed (restart the API)"
+    fi
+  fi
+
+  local home db mode owner
+  db="$(env_value SUBJECTIVE_KEY_VAULT_DB)"
+  home="$(env_value SUBJECTIVE_CHAT_HOME)"
+  db="${db:-${home:-/home/$SETUP_USER/.subjective_chat}/key_vault.sqlite3}"
+  if [[ -f "$db" ]]; then
+    mode="$(mode_of "$db")"
+    owner="$(owner_of "$db")"
+    if [[ "$mode" == "600" && "$owner" == "$SETUP_USER" ]]; then
+      ok "Key Vault file $db mode 600 owner $owner"
+    else
+      fail "Key Vault file $db is mode $mode owner $owner, expected 600 $SETUP_USER"
+    fi
+    if command -v sqlite3 >/dev/null && ! sqlite3 -readonly "$db" "SELECT 1 FROM key_vault_secret LIMIT 0" >/dev/null 2>&1; then
+      fail "Key Vault file $db has no key_vault_secret table"
+    fi
+  else
+    ok "Key Vault file not created yet; DevAgents creates $db on first use"
+  fi
+  printf 'note Key Vault backup: keep %s and %s together; without the key the secrets cannot be read\n' "$ENV_FILE" "$db"
+
+  local base curl_tls=() code
+  base="$(api_base)"
+  [[ "$base" == https:* ]] && curl_tls=(-k)
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${curl_tls[@]}" "$base/api/company-key-vault/secrets" || true)"
+  if [[ "$code" == "401" ]]; then
+    ok "Key Vault API answers and refuses a request with no sign-in"
+  elif [[ "$code" == "404" ]]; then
+    fail "Key Vault API missing (/api/company-key-vault returned 404); update DevAgents"
+  else
+    fail "Key Vault API without a sign-in returned $code, expected 401"
+  fi
+
+  # Owners and admins are named by the dashboard. Ask about a user that cannot exist:
+  # the answer must be {"allowed":false}, which also proves the service token works.
+  local token company api curlcfg body
+  token="$(env_value SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN)"
+  company="$(env_value COORDINATION_COMPANY_ID)"
+  api="$(env_value SUBJECTIVE_DEVAGENTS_WORKFLOW_API)"
+  api="${api:-https://dashboard.subjectivetechnologies.com/api/worktwins}"
+  api="${api%/}"
+  if [[ -z "$token" || -z "$company" ]]; then
+    fail "Key Vault owner check not tested; service token or company id is unset"
+    return
+  fi
+  curlcfg="$(mktemp)"
+  chmod 600 "$curlcfg"
+  printf 'header = "X-Workflow-Service-Token: %s"\n' "$token" >"$curlcfg"
+  body="$(curl -sS --max-time 10 -K "$curlcfg" -A 'Mozilla/5.0 (Subjective company verify)' \
+    -H 'Content-Type: application/json' --data '{"user":"company-verify-probe-not-a-user"}' \
+    "$api/companies/$company/key-vault-access" 2>/dev/null || true)"
+  rm -f "$curlcfg"
+  if grep -q '"allowed"[[:space:]]*:[[:space:]]*false' <<<"$body"; then
+    ok "Key Vault owner check: the dashboard answers for this company"
+  else
+    fail "Key Vault owner check failed at $api (answer: ${body:0:120}); nobody can open the vault"
+  fi
+}
+
 check_provider_logins() {
   local count
   if [[ ! -d "$PROXY_DIR/auths" ]]; then
@@ -917,6 +1011,7 @@ check_unit "subjective-devagents-fastapi.service" "$RUNNER"
 check_listeners
 check_public_dns
 check_http
+check_key_vault
 check_cliproxy_signin
 check_proxy_remote
 check_company_clone

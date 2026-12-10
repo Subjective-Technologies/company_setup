@@ -75,6 +75,21 @@ For HTTPS, put the certificate at `/etc/subjective-devagents-fastapi/tls/fullcha
 
 A channel run reports its progress to the Chat API. `company_setup.sh` writes `COORDINATION_COMPANY_ID`, `COORDINATION_CALLBACK_URL` and `SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN` into `/etc/subjective-devagents-fastapi.env`. It takes the company id and service token from `SUBJECTIVE_WORKFLOW_COMPANY` and `SUBJECTIVE_WORKFLOW_SERVICE_TOKEN`, either in its own environment or in the `.env` of the company repository cloned into `/<company>/<company>`. Without them DevAgents reports with the member's Firebase sign-in, and a run that outlives it fails with `invalid_token`. If the repository is cloned after setup, run the script again. `company_verify.sh` warns while any of the three is missing.
 
+## Key Vault
+
+Each company's Key Vault lives on its own server, inside DevAgents. The dashboard's Key Vault page and the agents' tools (`ListCompanyCredentials`, `PushWithCompanyCredential`) use it. The platform keeps no copy of the secrets.
+
+- **Key.** `company_setup.sh` writes `SUBJECTIVE_KEY_VAULT_KEY` (32 random bytes, hex) into `/etc/subjective-devagents-fastapi.env` once and never prints it. A re-run keeps the existing key. DevAgents takes the key out of its environment at startup and makes its process unreadable to the `subjective` user, the user that agent shells run as.
+- **Data.** Secrets are encrypted with AES-256-GCM in `$SUBJECTIVE_CHAT_HOME/key_vault.sqlite3` (mode 600, owned by `subjective`). Set `SUBJECTIVE_KEY_VAULT_DB` to store them elsewhere.
+- **Backup.** Back up the env file and the vault file together. Without the key, the secrets cannot be read.
+- **Access.** Only the company's active owners and admins can use the vault. DevAgents asks the dashboard (`POST /api/worktwins/companies/<id>/key-vault-access`, authenticated with the workflow service token) whether the user may. No secret is sent in that call.
+- **Verify.** `company_verify.sh` checks:
+  - that the key is set;
+  - that `subjective` cannot read the DevAgents process environment;
+  - the mode and owner of the vault file;
+  - that `/api/company-key-vault` refuses a request with no sign-in;
+  - that the dashboard's owner check answers for this company.
+
 ## AI users' WorkFootPrints
 
 `company_setup.sh` also installs `worktwins-ai-agents.service`. It turns the company AI users' DevAgents chats into WorkFootPrints and submits them to the semantizer. The semantizer scores each AI user against every human and against the AI users of its own company only. One service serves every AI user on the machine and runs as root. `AI_AGENTS=0` skips it.

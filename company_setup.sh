@@ -1828,6 +1828,8 @@ if [[ "$CLONE_ONLY" -eq 1 ]]; then
     exit 1
   fi
   log "company $COMPANY_NAME (company clone only)"
+  # Commands run as $SETUP_USER, who cannot enter root's folders (git: "failed to stat").
+  cd /
   prepare_company_clone
   install_company_acl_fix
   log "done"

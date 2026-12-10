@@ -712,8 +712,9 @@ PY
   else
     fail "$SETUP_USER cannot run git in the company workspace $repo"
   fi
+  # Files $SETUP_USER owns but keeps read-only (a JDK's legal notices) are its own to chmod.
   local denied
-  denied="$(sudo -u "$SETUP_USER" find "$repo" -path "$repo/.git" -prune -o -path "$repo/.worktrees" -prune -o ! -type l ! -writable -print 2>/dev/null | head -n 3)"
+  denied="$(sudo -u "$SETUP_USER" find "$repo" -path "$repo/.git" -prune -o -path "$repo/.worktrees" -prune -o ! -type l ! -writable ! -user "$SETUP_USER" -print 2>/dev/null | head -n 3)"
   if [[ -n "$denied" ]]; then
     fail "company clone has files $SETUP_USER cannot write, e.g. ${denied//$'\n'/, } (re-run company_setup.sh)"
   else

@@ -689,6 +689,12 @@ PY
   else
     fail "$SETUP_USER does not trust root-owned repositories; agent git calls fail with dubious ownership (worktree_observation_failed). Re-run company_setup.sh"
   fi
+  if [[ -x /usr/local/sbin/subjective-company-acl-fix ]] && systemctl is-enabled --quiet subjective-company-acl.timer 2>/dev/null \
+      && systemctl is-active --quiet subjective-company-acl.timer; then
+    ok "subjective-company-acl.timer keeps files root creates in $clone writable by $SETUP_USER"
+  else
+    fail "subjective-company-acl.timer is not running; files root builds or checks out become read-only to the agents (re-run company_setup.sh)"
+  fi
   # Convention: the company's code is always at /<company>/<company>/workspace, usually a
   # symlink to the clone of its main repository. DevAgents runs agents there.
   local workspace="$clone/workspace" repo

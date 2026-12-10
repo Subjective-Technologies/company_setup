@@ -1500,6 +1500,76 @@ prepare_company_clone() {
 }
 COMPANY_CLONE=""
 
+# Default ACLs give $SETUP_USER rwX on every new file, but the ACL mask of a new file
+# comes from the mode its creator asked for. root's git, npm and wrangler (umask 022,
+# bins chmod 755) leave mask r-x, which hides the $SETUP_USER entry: agents then
+# cannot change files root built or checked out (TAGGY-3573 found 151). This
+# helper restores the mask on any file or folder missing group write, and a timer
+# runs it every 2 minutes. Git object files stay read-only by design and are
+# skipped; their folders are fixed, so $SETUP_USER can still add objects.
+COMPANY_ACL_FIX=/usr/local/sbin/subjective-company-acl-fix
+
+install_company_acl_fix() {
+  local group
+  group="$(id -gn "$SETUP_USER")"
+  log "company clone ACL repair: $COMPANY_ACL_FIX every 2 min (subjective-company-acl.timer)"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "dry-run: install $COMPANY_ACL_FIX and subjective-company-acl.{service,timer} for $COMPANY_CLONE"
+    return 0
+  fi
+  cat >"$COMPANY_ACL_FIX" <<'SCRIPT'
+#!/bin/bash
+# subjective-company-acl-fix <folder> <user> <group>: give <user> and <group> rwX
+# again on everything in <folder> whose ACL mask (shown as the group bits) lost
+# write. Written by company_setup.sh.
+set -u
+folder="$1" user="$2" group="$3"
+[[ -d "$folder" ]] || exit 0
+found=0
+while IFS= read -r -d '' path; do
+  found=$((found + 1))
+  if [[ -d "$path" && ! -L "$path" ]]; then
+    setfacl -m "u:${user}:rwx,g:${group}:rwx,m::rwx,d:u:${user}:rwX,d:g:${group}:rwX" -- "$path"
+  else
+    setfacl -m "u:${user}:rwX,g:${group}:rwX,m::rwX" -- "$path"
+  fi
+done < <(find "$folder" -xdev ! -type l ! -perm -g=w ! \( -type f \( -path '*/.git/objects/*' \
+  -o -path '*/.git/modules/*/objects/*' \) \) -print0)
+if [[ "$found" -gt 0 ]]; then
+  echo "repaired ACL on $found path(s) in $folder"
+fi
+SCRIPT
+  chmod 755 "$COMPANY_ACL_FIX"
+  cat >/etc/systemd/system/subjective-company-acl.service <<UNIT
+[Unit]
+Description=Keep the company clone writable by ${SETUP_USER}
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=${COMPANY_ACL_FIX} ${COMPANY_CLONE} ${SETUP_USER} ${group}
+SyslogIdentifier=company-acl
+UNIT
+  cat >/etc/systemd/system/subjective-company-acl.timer <<'UNIT'
+[Unit]
+Description=Repair the company clone ACL mask every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now subjective-company-acl.timer >/dev/null
+  # Repair now, so a re-run fixes an existing clone at once.
+  "$COMPANY_ACL_FIX" "$COMPANY_CLONE" "$SETUP_USER" "$group"
+  log "ok   subjective-company-acl.timer enabled"
+}
+
 # DevAgents has no single deploy target: each company server follows the `stable`
 # tag, which the DevAgents pipeline moves only to commits whose tests passed. A timer
 # runs the repository's own scripts/update_from_stable.sh: fast-forward only, local
@@ -1804,6 +1874,7 @@ fi
 
 chown_tree
 prepare_company_clone
+install_company_acl_fix
 install_venv
 install_cliproxy_binary
 write_env_file
@@ -1835,6 +1906,7 @@ log "client key: $ENV_FILE (not printed)"
 log "management sign-in: Firebase user id, token, and the company name"
 log "not installed: nginx :8788, port-80 socket, legacy Node :8787, logs service, vendor CLIs"
 log "company repo: clone it into ${COMPANY_CLONE:-/<company>/<company>} (dashboard: Companies -> computer -> repositories); agents write there"
+log "company clone ACL: subjective-company-acl.timer keeps files root creates writable by $SETUP_USER (journalctl -t company-acl)"
 log "updates: subjective-devagents-update.timer follows the tested 'stable' tag (journalctl -t devagents-update)"
 log "still manual: provider login into $PROXY_DIR/auths"
 log "API: https://<company>-devagents.<zone>:8080 (Let's Encrypt; subjective-api-tls.timer retries until DNS resolves)"

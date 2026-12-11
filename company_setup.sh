@@ -1939,6 +1939,7 @@ log "not installed: nginx :8788, port-80 socket, legacy Node :8787, logs service
 log "company repo: clone it into ${COMPANY_CLONE:-/<company>/<company>} (dashboard: Companies -> computer -> repositories); agents write there"
 log "company clone ACL: subjective-company-acl.timer keeps files root creates writable by $SETUP_USER (journalctl -t company-acl)"
 log "updates: subjective-devagents-update.timer follows the tested 'stable' tag (journalctl -t devagents-update)"
+log "latency: sudo python3 $API_DIR/scripts/latency_report.py [--hours 24 | --turn <id>] (turns, model calls, CLIProxy, refusals)"
 log "still manual: provider login into $PROXY_DIR/auths"
 log "API: https://<company>-devagents.<zone>:8080 (Let's Encrypt; subjective-api-tls.timer retries until DNS resolves)"
 log "public DNS: <company>-devagents.<zone>, <company>-api.<zone>, and proxied <company>-cliproxy.<zone> -> :8317"

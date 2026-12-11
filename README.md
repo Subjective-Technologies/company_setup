@@ -73,6 +73,17 @@ The same binary accepts `--codex-login`, `--xai-login`, and `--kimi-login`.
 
 For HTTPS, put the certificate at `/etc/subjective-devagents-fastapi/tls/fullchain.pem` and the key at `privkey.pem`, then restart `subjective-devagents-fastapi`. The service listens with TLS when both files are present.
 
+## Response times
+
+Every agent turn ends its execution record with a `Timing:` line: wait to start, model calls, tool calls, the rest, and the Chat API journal calls it made. For the whole server, read-only:
+
+```bash
+sudo python3 /subjective/services/subjective_devagents_fastapi/scripts/latency_report.py --hours 24
+sudo python3 /subjective/services/subjective_devagents_fastapi/scripts/latency_report.py --turn <turn id>
+```
+
+It puts each DevAgents turn next to CLIProxy's per-request durations and lists findings: slow model calls and which upstream served them, failed or substituted CLIProxy requests, slow tools, refused dispatch starts with their codes, and turns cut off by a restart.
+
 ## Chat API callbacks
 
 A channel run reports its progress to the Chat API. `company_setup.sh` writes `COORDINATION_COMPANY_ID`, `COORDINATION_CALLBACK_URL` and `SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN` into `/etc/subjective-devagents-fastapi.env`. It takes the company id and service token from `SUBJECTIVE_WORKFLOW_COMPANY` and `SUBJECTIVE_WORKFLOW_SERVICE_TOKEN`, either in its own environment or in the `.env` of the company repository cloned into `/<company>/<company>`. Without them DevAgents reports with the member's Firebase sign-in, and a run that outlives it fails with `invalid_token`. If the repository is cloned after setup, run the script again. `company_verify.sh` warns while any of the three is missing.

@@ -742,6 +742,8 @@ check_update_timer() {
     detail="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("at",""), d.get("detail",""))' "$status_file" 2>/dev/null)"
     case "$outcome" in
       current|updated|available) ok "last update check: $outcome ($detail)" ;;
+      # Agent turns were running: the release waits for an idle moment (forced after 6 h).
+      deferred) ok "last update check: deferred ($detail)" ;;
       *) warn "last update check: $outcome ($detail); see journalctl -t devagents-update" ;;
     esac
   else

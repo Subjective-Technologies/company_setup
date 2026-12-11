@@ -1579,7 +1579,9 @@ UNIT
 # DevAgents has no single deploy target: each company server follows the `stable`
 # tag, which the DevAgents pipeline moves only to commits whose tests passed. A timer
 # runs the repository's own scripts/update_from_stable.sh: fast-forward only, local
-# edits kept, running agent turns drained first, rollback if the service is unhealthy.
+# edits kept, rollback if the service is unhealthy. The checkout changes only once no
+# agent turn runs: a busy server keeps its release and the next run tries again (2 min
+# wait each time); an update pending for 6 hours waits 25 min and then restarts anyway.
 # UPDATE_TIMER=0 skips it (the server is then updated by hand).
 UPDATE_TIMER="${UPDATE_TIMER:-1}"
 

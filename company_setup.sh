@@ -132,10 +132,13 @@ AI_UNIT_CHANGED=0
 
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
 
-MODEL_CLAUDE="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_CLAUDE:-claude-sonnet-5-5}"
-MODEL_CODEX="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_CODEX:-gpt-5.6-sol}"
-MODEL_GROK="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_GROK:-grok-4.6}"
-MODEL_KIMI="${SUBJECTIVE_DEVAGENTS_LLM_MODEL_KIMI:-kimi-k2.8-code}"
+# No model ids are written by default. Any model id is retired sooner or later
+# (claude-sonnet-4-5-20250929 in December 2026 failed every agent that relied on it).
+# DevAgents uses whatever the company's CLIProxy serves, each agent keeps the model
+# chosen for it, and the IDE asks for a model when one is missing or no longer served.
+# An operator may still pin a provider default for this server by exporting
+# SUBJECTIVE_DEVAGENTS_LLM_MODEL_<PROVIDER>=<model> before the run; it is copied as given.
+MODEL_LINES="$(env | grep -E '^SUBJECTIVE_DEVAGENTS_LLM_MODEL_[A-Z0-9_]+=.+' | sort || true)"
 PUBLIC_API="${SUBJECTIVE_DEVAGENTS_PUBLIC_API-}"
 
 DRY_RUN=0
@@ -556,10 +559,7 @@ SUBJECTIVE_DEVAGENTS_EXEC_ENABLED=0
 SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE=${SUBJECTIVE_ROOT}
 SUBJECTIVE_DEVAGENTS_LLM_PROXY_URL=http://127.0.0.1:8317/v1
 SUBJECTIVE_DEVAGENTS_LLM_PROXY_API_KEY=${key}
-SUBJECTIVE_DEVAGENTS_LLM_MODEL_CLAUDE=${MODEL_CLAUDE}
-SUBJECTIVE_DEVAGENTS_LLM_MODEL_CODEX=${MODEL_CODEX}
-SUBJECTIVE_DEVAGENTS_LLM_MODEL_GROK=${MODEL_GROK}
-SUBJECTIVE_DEVAGENTS_LLM_MODEL_KIMI=${MODEL_KIMI}
+${MODEL_LINES}
 PYTHONPATH=${API_DIR}/src:${API_DIR}/libs/dependencies/subjective-abstract-data-source-package:${API_DIR}/libs/dependencies/brainboost_configuration_package:${API_DIR}/libs/dependencies/brainboost_data_source_logger_package
 EOF
   chmod 600 "$ENV_FILE"

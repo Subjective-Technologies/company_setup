@@ -255,10 +255,6 @@ check_env_contract() {
     SUBJECTIVE_DEVAGENTS_LLM_WORKSPACE \
     SUBJECTIVE_DEVAGENTS_LLM_PROXY_URL \
     SUBJECTIVE_DEVAGENTS_LLM_PROXY_API_KEY \
-    SUBJECTIVE_DEVAGENTS_LLM_MODEL_CLAUDE \
-    SUBJECTIVE_DEVAGENTS_LLM_MODEL_CODEX \
-    SUBJECTIVE_DEVAGENTS_LLM_MODEL_GROK \
-    SUBJECTIVE_DEVAGENTS_LLM_MODEL_KIMI \
     FIREBASE_PROJECT_ID
   do
     value="$(env_value "$key")"
@@ -609,33 +605,49 @@ check_http() {
   rm -f "$curlcfg"
   if [[ "$code" == "200" ]]; then
     ok "CLIProxy /v1/models accepts the client key"
-    check_default_models "$models"
+    check_default_models
   else
     fail "CLIProxy /v1/models with the client key returned $code, expected 200"
   fi
   rm -f "$models"
 }
 
-# An agent with no pinned model runs on its provider's default. A default the upstream retired
-# (claude-sonnet-4-5-20250929, December 2026) failed every such agent on its first call.
+# Provider defaults are optional. One that is set must still be served: an operator default
+# the upstream retired failed every agent relying on it. The provider list and the
+# model-to-provider grouping come from DevAgents' own code, so a new provider is checked
+# too and no provider or model is named here.
 check_default_models() {
-  local listing="$1" provider key model prefix
-  for provider in CLAUDE:claude- CODEX:gpt- GROK:grok- KIMI:kimi-; do
-    key="SUBJECTIVE_DEVAGENTS_LLM_MODEL_${provider%%:*}"
-    prefix="${provider#*:}"
-    model="$(env_value "$key")"
-    [[ -n "$model" ]] || continue
-    case "$(python3 -c '
-import json, sys
-ids = {row.get("id") for row in json.load(open(sys.argv[1])).get("data", []) if isinstance(row, dict)}
-print("served" if sys.argv[2] in ids else "family" if any(str(i).startswith(sys.argv[3]) for i in ids) else "none")
-' "$listing" "$model" "$prefix" 2>/dev/null || echo unreadable)" in
-      served) ok "default $key=$model is served by CLIProxy" ;;
-      family) fail "default $key=$model is not served by CLIProxy (it serves other ${prefix%-} models); agents without a pinned model fail" ;;
-      none) warn "CLIProxy serves no ${prefix%-} model; connect that provider before agents use $key=$model" ;;
-      *) warn "could not read the CLIProxy model list to check $key" ;;
+  local report line
+  report="$(cd "$API_DIR" && set -a && . "$ENV_FILE" && set +a && \
+    PYTHONPATH="${API_DIR}/src" "${API_DIR}/.venv/bin/python" - <<'PY' 2>/dev/null
+import os
+from subjective_devagents_fastapi.language_models.catalog import proxy_models
+from subjective_devagents_fastapi.language_models.legacy import PROXY_MODEL_ENV
+served = proxy_models(force=True)
+for provider, env in sorted(PROXY_MODEL_ENV.items()):
+    model = os.environ.get(env, "").strip()
+    models = served.get(provider, [])
+    if not model:
+        print(f"ok   {provider}: no default set; agents use their chosen model ({len(models)} served)")
+    elif model in models:
+        print(f"ok   default {env}={model} is served")
+    elif models:
+        print(f"FAIL default {env}={model} is not served (the proxy serves {len(models)} other {provider} models); unset it or pick a served one")
+    else:
+        print(f"warn default {env}={model}: the proxy serves no {provider} model yet")
+PY
+  )" || true
+  if [[ -z "$report" ]]; then
+    warn "could not read the CLIProxy model list through DevAgents to check provider defaults"
+    return
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      "ok   "*) ok "${line#ok   }" ;;
+      "warn "*) warn "${line#warn }" ;;
+      "FAIL "*) fail "${line#FAIL }" ;;
     esac
-  done
+  done <<<"$report"
 }
 
 check_cliproxy_signin() {

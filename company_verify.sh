@@ -603,13 +603,39 @@ check_http() {
   curlcfg="$(mktemp)"
   chmod 600 "$curlcfg"
   printf 'header = "Authorization: Bearer %s"\n' "$key" >"$curlcfg"
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -K "$curlcfg" http://127.0.0.1:8317/v1/models || true)"
+  local models
+  models="$(mktemp)"
+  code="$(curl -s -o "$models" -w '%{http_code}' --max-time 8 -K "$curlcfg" http://127.0.0.1:8317/v1/models || true)"
   rm -f "$curlcfg"
   if [[ "$code" == "200" ]]; then
     ok "CLIProxy /v1/models accepts the client key"
+    check_default_models "$models"
   else
     fail "CLIProxy /v1/models with the client key returned $code, expected 200"
   fi
+  rm -f "$models"
+}
+
+# An agent with no pinned model runs on its provider's default. A default the upstream retired
+# (claude-sonnet-4-5-20250929, December 2026) failed every such agent on its first call.
+check_default_models() {
+  local listing="$1" provider key model prefix
+  for provider in CLAUDE:claude- CODEX:gpt- GROK:grok- KIMI:kimi-; do
+    key="SUBJECTIVE_DEVAGENTS_LLM_MODEL_${provider%%:*}"
+    prefix="${provider#*:}"
+    model="$(env_value "$key")"
+    [[ -n "$model" ]] || continue
+    case "$(python3 -c '
+import json, sys
+ids = {row.get("id") for row in json.load(open(sys.argv[1])).get("data", []) if isinstance(row, dict)}
+print("served" if sys.argv[2] in ids else "family" if any(str(i).startswith(sys.argv[3]) for i in ids) else "none")
+' "$listing" "$model" "$prefix" 2>/dev/null || echo unreadable)" in
+      served) ok "default $key=$model is served by CLIProxy" ;;
+      family) fail "default $key=$model is not served by CLIProxy (it serves other ${prefix%-} models); agents without a pinned model fail" ;;
+      none) warn "CLIProxy serves no ${prefix%-} model; connect that provider before agents use $key=$model" ;;
+      *) warn "could not read the CLIProxy model list to check $key" ;;
+    esac
+  done
 }
 
 check_cliproxy_signin() {

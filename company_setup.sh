@@ -72,9 +72,8 @@
 #
 # Re-running keeps existing checkouts, keys, env, and unit files. A CLIProxy
 # binary that is not this fork, or that does not match the checkout, is rebuilt
-# and the proxy is restarted. In config.yaml only server.host,
-# management.allow-remote and disable-control-panel are re-enforced (and the
-# proxy restarted if one of them changed).
+# and the proxy is restarted. Setup restores the listener, remote access
+# and panel settings in config.yaml and restarts the proxy if they change.
 # If /subjective is already the full monorepo, the script stops and changes nothing.
 
 set -euo pipefail
@@ -570,11 +569,11 @@ env_value() {
   grep -m1 "^${key}=" "$ENV_FILE" | cut -d= -f2-
 }
 
-# Rewrite only server.host, management.allow-remote and
-# management.disable-control-panel in an existing config. Keys stay as they are.
+# Keep the installed panel paired with the Firebase session format in the binary.
+# Preserve credentials and the indentation used by CLIProxy when it saves YAML.
 enforce_proxy_network() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "dry-run: enforce $PROXY_CONFIG host='${PROXY_HOST}' allow-remote=${PROXY_ALLOW_REMOTE} disable-control-panel=${PROXY_DISABLE_PANEL}"
+    log "dry-run: enforce $PROXY_CONFIG host='${PROXY_HOST}' allow-remote=${PROXY_ALLOW_REMOTE} disable-control-panel=${PROXY_DISABLE_PANEL} disable-auto-update-panel=true"
     return 0
   fi
   local result
@@ -583,33 +582,42 @@ import pathlib, re, sys
 path, host, allow, panel = sys.argv[1:5]
 want = {
     "server": {"host": '"%s"' % host},
-    "management": {"allow-remote": allow, "disable-control-panel": panel},
+    "management": {
+        "allow-remote": allow,
+        "disable-control-panel": panel,
+        "disable-auto-update-panel": "true",
+    },
 }
 lines = pathlib.Path(path).read_text().splitlines()
 out, section, seen = [], None, {k: set() for k in want}
+indents = {}
+sections = set()
 def flush(sec):
     if sec in want:
         for key, val in want[sec].items():
             if key not in seen[sec]:
-                out.append("  %s: %s" % (key, val))
+                out.append("%s%s: %s" % (indents.get(sec, "  "), key, val))
                 seen[sec].add(key)
 for line in lines:
     top = re.match(r"^([A-Za-z0-9_-]+):\s*(#.*)?$", line)
     if top or (line and not line.startswith((" ", "#"))):
         flush(section)
         section = top.group(1) if top else None
+        if section in want:
+            sections.add(section)
         out.append(line)
         continue
-    m = re.match(r"^  ([A-Za-z0-9_-]+):", line)
-    if section in want and m and m.group(1) in want[section]:
-        key = m.group(1)
-        out.append("  %s: %s" % (key, want[section][key]))
-        seen[section].add(key)
-        continue
+    m = re.match(r"^( +)([A-Za-z0-9_-]+):", line)
+    if section in want and m:
+        indent, key = m.groups()
+        if indent == indents.setdefault(section, indent) and key in want[section]:
+            out.append("%s%s: %s" % (indent, key, want[section][key]))
+            seen[section].add(key)
+            continue
     out.append(line)
 flush(section)
 for sec in want:
-    if sec not in [l.rstrip(":") for l in out if re.match(r"^[A-Za-z0-9_-]+:$", l)]:
+    if sec not in sections:
         out.append(sec + ":")
         for key, val in want[sec].items():
             out.append("  %s: %s" % (key, val))
@@ -624,7 +632,7 @@ PY
 )"
   if [[ "$result" == "changed" ]]; then
     PROXY_CONFIG_CHANGED=1
-    log "fix  $PROXY_CONFIG host='${PROXY_HOST}' allow-remote=${PROXY_ALLOW_REMOTE} disable-control-panel=${PROXY_DISABLE_PANEL}"
+    log "fix  $PROXY_CONFIG host='${PROXY_HOST}' allow-remote=${PROXY_ALLOW_REMOTE} disable-control-panel=${PROXY_DISABLE_PANEL} disable-auto-update-panel=true"
   else
     log "ok   $PROXY_CONFIG network settings"
   fi
@@ -659,6 +667,7 @@ management:
   allow-remote: ${PROXY_ALLOW_REMOTE}
   secret-key: "${management_key}"
   disable-control-panel: ${PROXY_DISABLE_PANEL}
+  disable-auto-update-panel: true
 access:
   api-keys:
     - "${client_key}"

@@ -675,6 +675,11 @@ check_proxy_remote() {
   else
     fail "CLIProxy management allow-remote is not true; the dashboard cannot manage it"
   fi
+  if grep -Eq '^[[:space:]]+disable-auto-update-panel:[[:space:]]*true[[:space:]]*(#.*)?$' "$PROXY_CONFIG"; then
+    ok "CLIProxy keeps the installed management panel"
+  else
+    fail "CLIProxy can update the panel independently of Firebase sign-in. Re-run company_setup.sh"
+  fi
   local body code
   body="$(mktemp)"
   code="$(curl -s -o "$body" -w '%{http_code}' --max-time 5 http://127.0.0.1:8317/management.html || true)"

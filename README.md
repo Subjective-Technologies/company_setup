@@ -56,6 +56,12 @@ Setup sets `management.disable-auto-update-panel` to `true` on new and existing 
 
 For an existing server, update the CLIProxy checkout to a reviewed revision containing the Firebase session fix (`03bd365` or later on main) before re-running setup. Setup keeps the current checkout and rebuilds the binary when the revision changes. After an upgrade, sign in at `/management.html` and reload the dashboard. Neither step should ask for a Management Key.
 
+### DevAgents release
+
+A new DevAgents checkout starts at the `stable` tag, the release whose tests passed in CI, not at the newest commit on main. `DEVAGENTS_REF=<tag or branch>` picks another starting point. If the tag is missing, the checkout stays on main and the run prints a warning. `subjective-devagents-update.timer` then fast-forwards the checkout every 10 minutes as `stable` moves. An existing checkout is never moved by setup.
+
+At the end of the run, setup checks that DevAgents retries refused finish receipts with backoff and moves permanent refusals to a dead-letter table (DevAgents `54eeb7a` or later). It checks that the code is there and that the running service created both tables, `coordination_completion_retries` and `coordination_completions_dead`. Older releases resent a refused receipt every second with no limit. If the checkout is older, the run stops and prints the update command. The update timer is already installed by then. `company_verify.sh` runs the same check and warns when any receipt is in the dead-letter table.
+
 ## Company repository folder
 
 The script also creates `/<company>/<company>`, for example `/cardnexia/cardnexia`. The folder name is the company name in lowercase, with anything other than letters, digits and `_` turned into `_`. A space becomes `_`, so `Company Name` is `/company_name/company_name`. A hyphen in the name becomes `_` too. Certificate hostnames stay hyphenated (`company-name-devagents.<zone>`), because a DNS label cannot contain `_` or a space. The company's own repository is cloned there, and the agents write the company's model and code there, for example `/cardnexia/cardnexia/architecture/cardnexia.xmi`. The UML editor opens that file.

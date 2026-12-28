@@ -796,6 +796,47 @@ check_update_timer() {
   fi
 }
 
+# DevAgents 54eeb7a: a finish receipt the coordination journal refuses for good goes to
+# coordination_completions_dead after one try; others back off from 5 s to 10 min. Older
+# releases resent a refused receipt every second forever. The service creates both tables
+# when it starts, so they show that the running release has the fix. Reads only the schema.
+check_completion_replay() {
+  local src="$API_DIR/src/subjective_devagents_fastapi" db home missing
+  if [[ -f "$src/secret_redaction.py" ]] && grep -q '^REPLAY_PERMANENT' "$src/collaboration.py" 2>/dev/null; then
+    ok "DevAgents backs off and dead-letters refused finish receipts"
+  else
+    fail "DevAgents in $API_DIR resends refused finish receipts every second (needs 54eeb7a). Update DevAgents (stable tag)."
+    return
+  fi
+  db="$(env_value SUBJECTIVE_LANGUAGE_MODELS_DB)"
+  if [[ -z "$db" ]]; then
+    home="$(env_value SUBJECTIVE_CHAT_HOME)"
+    db="${home:-/home/${SETUP_USER}/.subjective_chat}/language_models.sqlite3"
+  fi
+  missing="$(python3 - "$db" <<'PY'
+import sqlite3, sys
+try:
+    db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+    names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+except sqlite3.Error:
+    names = set()
+for table in ("coordination_completion_retries", "coordination_completions_dead"):
+    if table not in names:
+        print(table)
+PY
+)"
+  if [[ -n "$missing" ]]; then
+    fail "$db lacks $(tr '\n' ' ' <<<"$missing")- the running service predates the checkout (restart subjective-devagents-fastapi.service)"
+    return
+  fi
+  ok "finish-receipt retry and dead-letter tables in $db"
+  local dead
+  dead="$(python3 -c 'import sqlite3,sys; print(sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("SELECT count(*) FROM coordination_completions_dead").fetchone()[0])' "$db" 2>/dev/null || echo "?")"
+  if [[ "$dead" != "0" ]]; then
+    warn "$dead finish receipt(s) refused for good in coordination_completions_dead (journalctl -u subjective-devagents-fastapi.service | grep -i 'dead letter')"
+  fi
+}
+
 # The company's Key Vault lives in DevAgents on this server (company_key_vault.py).
 # Checks the encryption key, that a same-UID shell cannot read it back out of the
 # running process, the vault file, the routes, and the dashboard's owner/admin check.
@@ -1083,6 +1124,7 @@ check_cliproxy_signin
 check_proxy_remote
 check_company_clone
 check_update_timer
+check_completion_replay
 check_provider_logins
 check_ai_agents
 

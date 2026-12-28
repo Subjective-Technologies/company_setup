@@ -79,6 +79,10 @@
 set -euo pipefail
 
 GIT_ORG="${GIT_ORG:-https://github.com/Subjective-Technologies}"
+# A new DevAgents checkout starts at the tested release, the same `stable` tag the update
+# timer follows, not at main's newest (possibly untested) commit. The timer only
+# fast-forwards, so a checkout cloned ahead of `stable` would stay on untested code.
+DEVAGENTS_REF="${DEVAGENTS_REF:-stable}"
 SUBJECTIVE_ROOT="${SUBJECTIVE_ROOT:-/subjective}"
 COMPANY_FILE="${COMPANY_FILE:-/company_name}"
 COMPANY_GUARD="${COMPANY_GUARD:-/usr/local/sbin/subjective-require-company-name}"
@@ -232,6 +236,8 @@ read_company_file() {
 clone_repo() {
   local rel_url="$1"
   local rel_dest="$2"
+  # Optional: the tag or branch a NEW checkout starts at. An existing checkout is kept.
+  local start_ref="${3:-}"
   local url="$GIT_ORG/$rel_url"
   local dest="$SUBJECTIVE_ROOT/$rel_dest"
 
@@ -251,7 +257,7 @@ clone_repo() {
     echo "refuse: $dest exists and is not a git checkout" >&2
     exit 1
   fi
-  log "clone $url"
+  log "clone $url${start_ref:+ at $start_ref}"
   log "  ->  $dest"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     return 0
@@ -260,7 +266,21 @@ clone_repo() {
   # Submodule URLs in the API repo are SSH. Rewrite them to HTTPS for this clone
   # so a server with no GitHub key can fetch the public repositories.
   GIT_TERMINAL_PROMPT=0 git -c url.https://github.com/.insteadOf=git@github.com: \
-    clone --recurse-submodules "$url" "$dest"
+    clone "$url" "$dest"
+  if [[ -n "$start_ref" ]]; then
+    local target
+    if target="$(git -C "$dest" rev-parse -q --verify "${start_ref}^{commit}")" \
+       || target="$(git -C "$dest" rev-parse -q --verify "origin/${start_ref}^{commit}")"; then
+      # The default branch stays checked out, moved back to the release: the update
+      # timer fast-forwards it from there.
+      git -C "$dest" reset -q --hard "$target"
+      log "  at  $start_ref ${target:0:7}"
+    else
+      log "warn $url has no $start_ref; the checkout stays at the default branch"
+    fi
+  fi
+  GIT_TERMINAL_PROMPT=0 git -C "$dest" -c url.https://github.com/.insteadOf=git@github.com: \
+    submodule update --init --recursive
 }
 
 install_packages() {
@@ -986,6 +1006,57 @@ enforce_coordination_callbacks() {
     log "fix  $ENV_FILE SUBJECTIVE_DEVAGENTS_WORKFLOW_SERVICE_TOKEN (not printed)"
   fi
   chmod 600 "$ENV_FILE"
+}
+
+# Finish receipts the coordination journal refuses for good (a credential in the result)
+# go to a dead-letter table after one try; others back off from 5 s to 10 min. Until
+# DevAgents 54eeb7a a refused receipt was resent every second forever: one VPS
+# sent five of them about 290,000 times a day (2026-12-28). The tables are created when
+# the service starts, so they show that the running release has the fix.
+completion_replay_db() {
+  local db home
+  db="$(env_value SUBJECTIVE_LANGUAGE_MODELS_DB)"
+  if [[ -z "$db" ]]; then
+    home="$(env_value SUBJECTIVE_CHAT_HOME)"
+    db="${home:-/home/${SETUP_USER}/.subjective_chat}/language_models.sqlite3"
+  fi
+  printf '%s\n' "$db"
+}
+
+# Prints the missing tables, nothing when both exist. Reads only the schema.
+completion_replay_missing_tables() {
+  python3 - "$1" <<'PY'
+import sqlite3, sys
+try:
+    db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+    names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+except sqlite3.Error:
+    names = set()
+for table in ("coordination_completion_retries", "coordination_completions_dead"):
+    if table not in names:
+        print(table)
+PY
+}
+
+verify_completion_replay() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "dry-run: check finish-receipt replay (secret_redaction.py, retry and dead-letter tables)"
+    return 0
+  fi
+  local src="$API_DIR/src/subjective_devagents_fastapi"
+  if [[ ! -f "$src/secret_redaction.py" ]] || ! grep -q '^REPLAY_PERMANENT' "$src/collaboration.py"; then
+    echo "refuse: DevAgents at $(git -C "$API_DIR" -c safe.directory='*' rev-parse --short HEAD) replays refused finish receipts every second (no 54eeb7a). Update it: sudo API_DIR=$API_DIR $API_DIR/scripts/update_from_stable.sh" >&2
+    exit 1
+  fi
+  local db missing
+  db="$(completion_replay_db)"
+  missing="$(completion_replay_missing_tables "$db")"
+  if [[ -n "$missing" ]]; then
+    echo "refuse: $db lacks $(tr '\n' ' ' <<<"$missing")after the restart; the running service is not this checkout" >&2
+    journalctl -u subjective-devagents-fastapi.service -n 40 --no-pager >&2 || true
+    exit 1
+  fi
+  log "ok   finish receipts: backoff and dead letters ($db)"
 }
 
 write_company_guard() {
@@ -1905,7 +1976,7 @@ else
   mkdir -p "$SUBJECTIVE_ROOT"
 fi
 
-clone_repo "subjective_devagents_fastapi.git" "services/subjective_devagents_fastapi"
+clone_repo "subjective_devagents_fastapi.git" "services/subjective_devagents_fastapi" "$DEVAGENTS_REF"
 clone_repo "CLIProxyAPI.git" "services/CLIProxyAPI"
 clone_repo "subjective_chat.git" "clients/desktop/subjective_chat"
 if [[ "$AI_AGENTS" == "1" ]]; then
@@ -1939,6 +2010,8 @@ sync_public_dns
 setup_api_tls
 install_update_timer
 install_ai_agents
+# Last: a refusal here leaves the update timer installed, which brings the fix.
+verify_completion_replay
 
 log "done"
 log "services: cli-proxy-api.service on ${PROXY_HOST:-0.0.0.0}:8317, subjective-devagents-fastapi.service on :8080"
